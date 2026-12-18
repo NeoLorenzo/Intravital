@@ -11,7 +11,7 @@ pub struct Simulation {
     params_stride: u32,
     params_buf: wgpu::Buffer,
 
-    // Double-buffered cells, tissue bonds, and chemical fields
+    // Double-buffered cells, tissue bonds, chemical fields, and 2D micro-fluid velocity
     cells_a: wgpu::Buffer,
     cells_b: wgpu::Buffer,
     bonds_a: wgpu::Buffer,
@@ -20,9 +20,12 @@ pub struct Simulation {
     fields_a: wgpu::Buffer,
     fields_b: wgpu::Buffer,
     field_delta: wgpu::Buffer,
+    fluid_a: wgpu::Buffer,
+    fluid_b: wgpu::Buffer,
+    fluid_delta: wgpu::Buffer,
     _bond_proposals: wgpu::Buffer,
 
-    // Spatial hash grid buffers (kept alive via bind groups)
+    // Spatial hash grid buffers
     _grid_counts: wgpu::Buffer,
     _grid_offsets: wgpu::Buffer,
     _grid_block_sums: wgpu::Buffer,
@@ -48,21 +51,23 @@ pub struct Simulation {
     p_clamp_free_top: wgpu::ComputePipeline,
     p_bond_propose: wgpu::ComputePipeline,
     p_bond_accept: wgpu::ComputePipeline,
+    p_fluid_step: wgpu::ComputePipeline,
     p_field_step: wgpu::ComputePipeline,
     p_stats_clear: wgpu::ComputePipeline,
     p_stats_clear_events: wgpu::ComputePipeline,
     p_stats_reduce_cells: wgpu::ComputePipeline,
     p_stats_reduce_fields: wgpu::ComputePipeline,
 
-    // Ping-pong bind groups: index 0 reads A -> writes B, index 1 reads B -> writes A
+    // Ping-pong bind groups
     bg_grid: [wgpu::BindGroup; 2],
     bg_sim: [wgpu::BindGroup; 2],
-    bg_lifecycle: [wgpu::BindGroup; 2], // operates on cells_out / bonds_out
-    bg_bonds: [wgpu::BindGroup; 2],     // operates on cells_out / bonds_out
+    bg_lifecycle: [wgpu::BindGroup; 2],
+    bg_bonds: [wgpu::BindGroup; 2],
+    bg_fluid: [wgpu::BindGroup; 2],
     bg_field: [wgpu::BindGroup; 2],
     bg_stats: [wgpu::BindGroup; 2],
 
-    pub ping: usize, // 0 => active state is in *_a, 1 => active state is in *_b
+    pub ping: usize,
     pub initial_count: u32,
 }
 
@@ -83,6 +88,7 @@ impl Simulation {
         let (init_cells, init_genomes, init_bonds, init_free_list, init_free_top) =
             Self::generate_primordial_soup(initial_count, seed);
         let init_fields = Self::generate_initial_fields();
+        let init_fluid = vec![[0.0f32; 2]; FLUID_CELLS as usize];
 
         let cells_a = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("cells_a"),
@@ -125,13 +131,30 @@ impl Simulation {
             contents: bytemuck::cast_slice(&init_fields),
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
         });
-
         let field_delta = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("field_delta"),
             size: (FIELD_CELLS as u64) * 4 * 4,
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+
+        let fluid_a = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("fluid_a"),
+            contents: bytemuck::cast_slice(&init_fluid),
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        });
+        let fluid_b = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("fluid_b"),
+            contents: bytemuck::cast_slice(&init_fluid),
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        });
+        let fluid_delta = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("fluid_delta"),
+            size: (FLUID_CELLS as u64) * 2 * 4,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
         let bond_proposals = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("bond_proposals"),
             size: (MAX_CELLS as u64) * 4,
@@ -201,6 +224,7 @@ impl Simulation {
         let sim_src = format!("{common}\n{}", include_str!("shaders/sim_step.wgsl"));
         let life_src = format!("{common}\n{}", include_str!("shaders/lifecycle.wgsl"));
         let bonds_src = format!("{common}\n{}", include_str!("shaders/bonds.wgsl"));
+        let fluid_src = format!("{common}\n{}", include_str!("shaders/fluid_step.wgsl"));
         let field_src = format!("{common}\n{}", include_str!("shaders/field_step.wgsl"));
         let stats_src = format!("{common}\n{}", include_str!("shaders/stats.wgsl"));
 
@@ -219,6 +243,10 @@ impl Simulation {
         let sm_bonds = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("bonds_shader"),
             source: wgpu::ShaderSource::Wgsl(bonds_src.into()),
+        });
+        let sm_fluid = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("fluid_step_shader"),
+            source: wgpu::ShaderSource::Wgsl(fluid_src.into()),
         });
         let sm_field = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("field_step_shader"),
@@ -284,8 +312,10 @@ impl Simulation {
                 storage_ro(6),
                 storage_rw(7),
                 storage_ro(8),
-                storage_ro(9),
+                storage_rw(9),
                 storage_ro(10),
+                storage_ro(11),
+                storage_ro(12),
             ],
         });
         let bgl_life = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -313,6 +343,15 @@ impl Simulation {
                 storage_ro(7),
             ],
         });
+        let bgl_fluid = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("bgl_fluid"),
+            entries: &[
+                dyn_uniform(0),
+                storage_ro(1),
+                storage_rw(2),
+                storage_rw(3),
+            ],
+        });
         let bgl_field = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("bgl_field"),
             entries: &[
@@ -320,6 +359,7 @@ impl Simulation {
                 storage_ro(1),
                 storage_rw(2),
                 storage_rw(3),
+                storage_ro(4),
             ],
         });
         let bgl_stats = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -362,16 +402,13 @@ impl Simulation {
         let p_grid_scatter = make_pipe("grid_scatter", &bgl_grid, &sm_grid, "grid_scatter");
 
         let p_sim_step = make_pipe("sim_step", &bgl_sim, &sm_sim, "sim_step");
-
         let p_reclaim_dead = make_pipe("reclaim_dead", &bgl_life, &sm_life, "reclaim_dead");
         let p_spawn_mitosis = make_pipe("spawn_mitosis", &bgl_life, &sm_life, "spawn_mitosis");
         let p_clamp_free_top = make_pipe("clamp_free_top", &bgl_life, &sm_life, "clamp_free_top");
-
         let p_bond_propose = make_pipe("bond_propose", &bgl_bonds, &sm_bonds, "bond_propose");
         let p_bond_accept = make_pipe("bond_accept", &bgl_bonds, &sm_bonds, "bond_accept");
-
+        let p_fluid_step = make_pipe("fluid_step", &bgl_fluid, &sm_fluid, "fluid_step");
         let p_field_step = make_pipe("field_step", &bgl_field, &sm_field, "field_step");
-
         let p_stats_clear = make_pipe("stats_clear", &bgl_stats, &sm_stats, "stats_clear");
         let p_stats_clear_events = make_pipe(
             "stats_clear_events",
@@ -403,34 +440,13 @@ impl Simulation {
                 label: Some("bg_grid"),
                 layout: &bgl_grid,
                 entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: params_binding.clone(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: cells_in.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: grid_counts.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 3,
-                        resource: grid_offsets.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 4,
-                        resource: grid_block_sums.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 5,
-                        resource: grid_cursors.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 6,
-                        resource: sorted_indices.as_entire_binding(),
-                    },
+                    wgpu::BindGroupEntry { binding: 0, resource: params_binding.clone() },
+                    wgpu::BindGroupEntry { binding: 1, resource: cells_in.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 2, resource: grid_counts.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 3, resource: grid_offsets.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 4, resource: grid_block_sums.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 5, resource: grid_cursors.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 6, resource: sorted_indices.as_entire_binding() },
                 ],
             })
         };
@@ -439,55 +455,25 @@ impl Simulation {
                            cells_out: &wgpu::Buffer,
                            bonds_in: &wgpu::Buffer,
                            bonds_out: &wgpu::Buffer,
-                           fields_in: &wgpu::Buffer| {
+                           fields_in: &wgpu::Buffer,
+                           fluid_in: &wgpu::Buffer| {
             device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("bg_sim"),
                 layout: &bgl_sim,
                 entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: params_binding.clone(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: cells_in.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: cells_out.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 3,
-                        resource: genomes.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 4,
-                        resource: bonds_in.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 5,
-                        resource: bonds_out.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 6,
-                        resource: fields_in.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 7,
-                        resource: field_delta.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 8,
-                        resource: grid_offsets.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 9,
-                        resource: grid_counts.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 10,
-                        resource: sorted_indices.as_entire_binding(),
-                    },
+                    wgpu::BindGroupEntry { binding: 0, resource: params_binding.clone() },
+                    wgpu::BindGroupEntry { binding: 1, resource: cells_in.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 2, resource: cells_out.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 3, resource: genomes.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 4, resource: bonds_in.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 5, resource: bonds_out.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 6, resource: fields_in.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 7, resource: field_delta.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 8, resource: fluid_in.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 9, resource: fluid_delta.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 10, resource: grid_offsets.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 11, resource: grid_counts.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 12, resource: sorted_indices.as_entire_binding() },
                 ],
             })
         };
@@ -497,34 +483,13 @@ impl Simulation {
                 label: Some("bg_life"),
                 layout: &bgl_life,
                 entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: params_binding.clone(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: cells_out.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: genomes.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 3,
-                        resource: bonds_out.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 4,
-                        resource: free_list.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 5,
-                        resource: free_top.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 6,
-                        resource: stats_buf.as_entire_binding(),
-                    },
+                    wgpu::BindGroupEntry { binding: 0, resource: params_binding.clone() },
+                    wgpu::BindGroupEntry { binding: 1, resource: cells_out.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 2, resource: genomes.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 3, resource: bonds_out.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 4, resource: free_list.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 5, resource: free_top.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 6, resource: stats_buf.as_entire_binding() },
                 ],
             })
         };
@@ -534,63 +499,43 @@ impl Simulation {
                 label: Some("bg_bonds"),
                 layout: &bgl_bonds,
                 entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: params_binding.clone(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: cells_out.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: genomes.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 3,
-                        resource: bonds_out.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 4,
-                        resource: bond_proposals.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 5,
-                        resource: grid_offsets.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 6,
-                        resource: grid_counts.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 7,
-                        resource: sorted_indices.as_entire_binding(),
-                    },
+                    wgpu::BindGroupEntry { binding: 0, resource: params_binding.clone() },
+                    wgpu::BindGroupEntry { binding: 1, resource: cells_out.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 2, resource: genomes.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 3, resource: bonds_out.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 4, resource: bond_proposals.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 5, resource: grid_offsets.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 6, resource: grid_counts.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 7, resource: sorted_indices.as_entire_binding() },
                 ],
             })
         };
 
-        let make_bg_field = |fields_in: &wgpu::Buffer, fields_out: &wgpu::Buffer| {
+        let make_bg_fluid = |fluid_in: &wgpu::Buffer, fluid_out: &wgpu::Buffer| {
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("bg_fluid"),
+                layout: &bgl_fluid,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: params_binding.clone() },
+                    wgpu::BindGroupEntry { binding: 1, resource: fluid_in.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 2, resource: fluid_out.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 3, resource: fluid_delta.as_entire_binding() },
+                ],
+            })
+        };
+
+        let make_bg_field = |fields_in: &wgpu::Buffer,
+                             fields_out: &wgpu::Buffer,
+                             fluid_out: &wgpu::Buffer| {
             device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("bg_field"),
                 layout: &bgl_field,
                 entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: params_binding.clone(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: fields_in.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: fields_out.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 3,
-                        resource: field_delta.as_entire_binding(),
-                    },
+                    wgpu::BindGroupEntry { binding: 0, resource: params_binding.clone() },
+                    wgpu::BindGroupEntry { binding: 1, resource: fields_in.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 2, resource: fields_out.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 3, resource: field_delta.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 4, resource: fluid_out.as_entire_binding() },
                 ],
             })
         };
@@ -600,34 +545,19 @@ impl Simulation {
                 label: Some("bg_stats"),
                 layout: &bgl_stats,
                 entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: params_binding.clone(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: cells.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: genomes.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 3,
-                        resource: fields.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 4,
-                        resource: stats_buf.as_entire_binding(),
-                    },
+                    wgpu::BindGroupEntry { binding: 0, resource: params_binding.clone() },
+                    wgpu::BindGroupEntry { binding: 1, resource: cells.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 2, resource: genomes.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 3, resource: fields.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 4, resource: stats_buf.as_entire_binding() },
                 ],
             })
         };
 
         let bg_grid = [make_bg_grid(&cells_a), make_bg_grid(&cells_b)];
         let bg_sim = [
-            make_bg_sim(&cells_a, &cells_b, &bonds_a, &bonds_b, &fields_a),
-            make_bg_sim(&cells_b, &cells_a, &bonds_b, &bonds_a, &fields_b),
+            make_bg_sim(&cells_a, &cells_b, &bonds_a, &bonds_b, &fields_a, &fluid_a),
+            make_bg_sim(&cells_b, &cells_a, &bonds_b, &bonds_a, &fields_b, &fluid_b),
         ];
         let bg_lifecycle = [
             make_bg_life(&cells_b, &bonds_b),
@@ -637,9 +567,13 @@ impl Simulation {
             make_bg_bonds(&cells_b, &bonds_b),
             make_bg_bonds(&cells_a, &bonds_a),
         ];
+        let bg_fluid = [
+            make_bg_fluid(&fluid_a, &fluid_b),
+            make_bg_fluid(&fluid_b, &fluid_a),
+        ];
         let bg_field = [
-            make_bg_field(&fields_a, &fields_b),
-            make_bg_field(&fields_b, &fields_a),
+            make_bg_field(&fields_a, &fields_b, &fluid_b),
+            make_bg_field(&fields_b, &fields_a, &fluid_a),
         ];
         let bg_stats = [
             make_bg_stats(&cells_a, &fields_a),
@@ -658,6 +592,9 @@ impl Simulation {
             fields_a,
             fields_b,
             field_delta,
+            fluid_a,
+            fluid_b,
+            fluid_delta,
             _bond_proposals: bond_proposals,
             _grid_counts: grid_counts,
             _grid_offsets: grid_offsets,
@@ -680,6 +617,7 @@ impl Simulation {
             p_clamp_free_top,
             p_bond_propose,
             p_bond_accept,
+            p_fluid_step,
             p_field_step,
             p_stats_clear,
             p_stats_clear_events,
@@ -689,6 +627,7 @@ impl Simulation {
             bg_sim,
             bg_lifecycle,
             bg_bonds,
+            bg_fluid,
             bg_field,
             bg_stats,
             ping: 0,
@@ -700,11 +639,7 @@ impl Simulation {
     }
 
     pub fn active_cells_buffer(&self) -> &wgpu::Buffer {
-        if self.ping == 0 {
-            &self.cells_a
-        } else {
-            &self.cells_b
-        }
+        if self.ping == 0 { &self.cells_a } else { &self.cells_b }
     }
 
     pub fn cells_buffers(&self) -> (&wgpu::Buffer, &wgpu::Buffer) {
@@ -719,17 +654,21 @@ impl Simulation {
         (&self.fields_a, &self.fields_b)
     }
 
+    pub fn fluid_buffers(&self) -> (&wgpu::Buffer, &wgpu::Buffer) {
+        (&self.fluid_a, &self.fluid_b)
+    }
+
     pub fn genomes_buffer(&self) -> &wgpu::Buffer {
         &self.genomes
     }
 
-    /// Re-seed the dish with a fresh diverse primordial soup.
     pub fn reset(&mut self, queue: &wgpu::Queue, count: u32, seed: u64) {
         let count = count.min(MAX_CELLS - 1024);
         self.initial_count = count;
         let (init_cells, init_genomes, init_bonds, init_free_list, init_free_top) =
             Self::generate_primordial_soup(count, seed);
         let init_fields = Self::generate_initial_fields();
+        let init_fluid = vec![[0.0f32; 2]; FLUID_CELLS as usize];
 
         queue.write_buffer(&self.cells_a, 0, bytemuck::cast_slice(&init_cells));
         queue.write_buffer(&self.cells_b, 0, bytemuck::cast_slice(&init_cells));
@@ -738,10 +677,14 @@ impl Simulation {
         queue.write_buffer(&self.genomes, 0, bytemuck::cast_slice(&init_genomes));
         queue.write_buffer(&self.fields_a, 0, bytemuck::cast_slice(&init_fields));
         queue.write_buffer(&self.fields_b, 0, bytemuck::cast_slice(&init_fields));
+        queue.write_buffer(&self.fluid_a, 0, bytemuck::cast_slice(&init_fluid));
+        queue.write_buffer(&self.fluid_b, 0, bytemuck::cast_slice(&init_fluid));
         queue.write_buffer(&self.free_list, 0, bytemuck::cast_slice(&init_free_list));
         queue.write_buffer(&self.free_top, 0, bytemuck::bytes_of(&init_free_top));
-        let zeros = vec![0i32; (FIELD_CELLS as usize) * 4];
-        queue.write_buffer(&self.field_delta, 0, bytemuck::cast_slice(&zeros));
+        let zeros_f = vec![0i32; (FIELD_CELLS as usize) * 4];
+        queue.write_buffer(&self.field_delta, 0, bytemuck::cast_slice(&zeros_f));
+        let zeros_fl = vec![0i32; (FLUID_CELLS as usize) * 2];
+        queue.write_buffer(&self.fluid_delta, 0, bytemuck::cast_slice(&zeros_fl));
         let zero_stats = StatsGpu::default();
         queue.write_buffer(&self.stats_buf, 0, bytemuck::bytes_of(&zero_stats));
 
@@ -752,11 +695,8 @@ impl Simulation {
         self.params.selected_organism = INVALID_CELL;
     }
 
-    /// Run `steps` GPU simulation ticks in a single command encoder submission.
     pub fn step_batch(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, mut steps: u32) {
-        if steps == 0 {
-            return;
-        }
+        if steps == 0 { return; }
         while steps > 0 {
             let chunk = steps.min(MAX_BATCH_STEPS);
             steps -= chunk;
@@ -777,40 +717,35 @@ impl Simulation {
 
             let cell_wg = (MAX_CELLS + 255) / 256;
             let grid_wg = (GRID_CELLS + 255) / 256;
+            let fluid_wg = (FLUID_RES + 15) / 16;
             let field_wg = (FIELD_RES + 15) / 16;
 
             for i in 0..chunk {
                 let dyn_off = i * self.params_stride;
                 let p = self.ping;
 
-                // 1. Spatial hash grid build
+                // 1. Spatial hash grid
                 {
                     let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
                         label: Some("grid_build"),
                         timestamp_writes: None,
                     });
                     pass.set_bind_group(0, &self.bg_grid[p], &[dyn_off]);
-
                     pass.set_pipeline(&self.p_grid_clear);
                     pass.dispatch_workgroups(grid_wg, 1, 1);
-
                     pass.set_pipeline(&self.p_grid_count);
                     pass.dispatch_workgroups(cell_wg, 1, 1);
-
                     pass.set_pipeline(&self.p_scan_blocks);
                     pass.dispatch_workgroups(GRID_BLOCKS, 1, 1);
-
                     pass.set_pipeline(&self.p_scan_block_sums);
                     pass.dispatch_workgroups(1, 1, 1);
-
                     pass.set_pipeline(&self.p_scan_add_offsets);
                     pass.dispatch_workgroups(grid_wg, 1, 1);
-
                     pass.set_pipeline(&self.p_grid_scatter);
                     pass.dispatch_workgroups(cell_wg, 1, 1);
                 }
 
-                // 2. Tissue springs, vascular ATP sharing, morphogens, gene regulation, metabolism
+                // 2. Developmental cellular physics, Myocyte contraction, micro-fluid coupling & closed metabolism
                 {
                     let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
                         label: Some("sim_step"),
@@ -821,40 +756,46 @@ impl Simulation {
                     pass.dispatch_workgroups(cell_wg, 1, 1);
                 }
 
-                // 3. Race-free lifecycle: reclaim dead -> bonded mitosis / spore budding -> clamp stack
+                // 3. Reclaim dead + 4-mode developmental mitosis / spore budding
                 {
                     let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
                         label: Some("lifecycle"),
                         timestamp_writes: None,
                     });
                     pass.set_bind_group(0, &self.bg_lifecycle[p], &[dyn_off]);
-
                     pass.set_pipeline(&self.p_reclaim_dead);
                     pass.dispatch_workgroups(cell_wg, 1, 1);
-
                     pass.set_pipeline(&self.p_spawn_mitosis);
                     pass.dispatch_workgroups(cell_wg, 1, 1);
-
                     pass.set_pipeline(&self.p_clamp_free_top);
                     pass.dispatch_workgroups(1, 1, 1);
                 }
 
-                // 4. Race-free kin cross-linking into closed rings, rosettes & epithelial sheets (every 3rd tick)
+                // 4. Kin cross-linking (every 3rd tick)
                 if ((self.params.tick.wrapping_sub(chunk) + i + 1) % 3) == 0 {
                     let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
                         label: Some("bond_crosslink"),
                         timestamp_writes: None,
                     });
                     pass.set_bind_group(0, &self.bg_bonds[p], &[dyn_off]);
-
                     pass.set_pipeline(&self.p_bond_propose);
                     pass.dispatch_workgroups(cell_wg, 1, 1);
-
                     pass.set_pipeline(&self.p_bond_accept);
                     pass.dispatch_workgroups(cell_wg, 1, 1);
                 }
 
-                // 5. Chemical field diffusion, drifting sunlight pools & vents
+                // 5. 2D Micro-fluid velocity solver (256x256)
+                {
+                    let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                        label: Some("fluid_step"),
+                        timestamp_writes: None,
+                    });
+                    pass.set_bind_group(0, &self.bg_fluid[p], &[dyn_off]);
+                    pass.set_pipeline(&self.p_fluid_step);
+                    pass.dispatch_workgroups(fluid_wg, fluid_wg, 1);
+                }
+
+                // 6. Exact mass-conserving chemical diffusion + conservative fluid advection (512x512)
                 {
                     let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
                         label: Some("field_step"),
@@ -887,13 +828,10 @@ impl Simulation {
                 timestamp_writes: None,
             });
             pass.set_bind_group(0, &self.bg_stats[self.ping], &[0]);
-
             pass.set_pipeline(&self.p_stats_clear);
             pass.dispatch_workgroups(1, 1, 1);
-
             pass.set_pipeline(&self.p_stats_reduce_cells);
             pass.dispatch_workgroups(cell_wg, 1, 1);
-
             pass.set_pipeline(&self.p_stats_reduce_fields);
             pass.dispatch_workgroups(field_wg, field_wg, 1);
         }
@@ -939,9 +877,7 @@ impl Simulation {
         queue: &wgpu::Queue,
         cell_idx: u32,
     ) -> Option<(CellState, Genome)> {
-        if cell_idx >= MAX_CELLS {
-            return None;
-        }
+        if cell_idx >= MAX_CELLS { return None; }
         let c_size = std::mem::size_of::<CellState>() as u64;
         let g_size = std::mem::size_of::<Genome>() as u64;
         let staging = device.create_buffer(&wgpu::BufferDescriptor {
@@ -954,27 +890,13 @@ impl Simulation {
         let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("read_cell_enc"),
         });
-        enc.copy_buffer_to_buffer(
-            self.active_cells_buffer(),
-            (cell_idx as u64) * c_size,
-            &staging,
-            0,
-            c_size,
-        );
-        enc.copy_buffer_to_buffer(
-            &self.genomes,
-            (cell_idx as u64) * g_size,
-            &staging,
-            c_size,
-            g_size,
-        );
+        enc.copy_buffer_to_buffer(self.active_cells_buffer(), (cell_idx as u64) * c_size, &staging, 0, c_size);
+        enc.copy_buffer_to_buffer(&self.genomes, (cell_idx as u64) * g_size, &staging, c_size, g_size);
         queue.submit(Some(enc.finish()));
 
         let slice = staging.slice(..);
         let (tx, rx) = std::sync::mpsc::channel();
-        slice.map_async(wgpu::MapMode::Read, move |res| {
-            let _ = tx.send(res);
-        });
+        slice.map_async(wgpu::MapMode::Read, move |res| { let _ = tx.send(res); });
         device.poll(wgpu::Maintain::Wait);
         rx.recv().ok()?.ok()?;
 
@@ -983,14 +905,9 @@ impl Simulation {
         let genome: Genome = *bytemuck::from_bytes(&data[c_size as usize..]);
         drop(data);
         staging.unmap();
-        if cell.alive == 1 {
-            Some((cell, genome))
-        } else {
-            None
-        }
+        if cell.alive == 1 { Some((cell, genome)) } else { None }
     }
 
-    /// Pick the closest live cell and gather full multicellular summary for its organism!
     pub fn pick_nearest_cell(
         &self,
         device: &wgpu::Device,
@@ -1013,9 +930,7 @@ impl Simulation {
 
         let slice = staging.slice(..);
         let (tx, rx) = std::sync::mpsc::channel();
-        slice.map_async(wgpu::MapMode::Read, move |res| {
-            let _ = tx.send(res);
-        });
+        slice.map_async(wgpu::MapMode::Read, move |res| { let _ = tx.send(res); });
         device.poll(wgpu::Maintain::Wait);
         rx.recv().ok()?.ok()?;
 
@@ -1025,9 +940,7 @@ impl Simulation {
         let mut best_idx = None;
         let mut best_d2 = max_dist * max_dist;
         for (i, c) in cells.iter().enumerate() {
-            if c.alive != 1 {
-                continue;
-            }
+            if c.alive != 1 { continue; }
             let dx = c.pos[0] - world_pos[0];
             let dy = c.pos[1] - world_pos[1];
             let d2 = dx * dx + dy * dy;
@@ -1041,34 +954,23 @@ impl Simulation {
         let picked = cells[idx as usize];
         let org_id = picked.organism_id;
 
-        // Summarize the entire multicellular organism sharing `org_id`
         let mut org = OrganismInfo {
             organism_id: org_id,
             ..Default::default()
         };
-        let mut bond_sum = 0u32;
         for c in cells.iter() {
             if c.alive == 1 && c.organism_id == org_id {
                 org.cell_count += 1;
                 org.total_energy += c.energy;
                 org.max_radius = org.max_radius.max(c.radius);
-                let bc = (c.state_flags >> 8) & 15;
-                bond_sum += bc;
-                // Classify dominant live color channel into functional role
-                let [r, g, b, _] = c.color_tint;
-                if g >= r && g >= b {
-                    org.photo_cells += 1;
-                } else if r >= g && r >= b {
-                    org.chemo_cells += 1;
-                } else if b > r && g > 0.65 {
-                    org.motile_cells += 1;
-                } else {
-                    org.core_storage_cells += 1;
+                match (c.state_flags >> 4) & 15 {
+                    TYPE_PHOTOCYTE => org.photo_cells += 1,
+                    TYPE_FLAGELLOCYTE => org.flag_cells += 1,
+                    TYPE_MYOCYTE => org.myo_cells += 1,
+                    TYPE_DECOMPOSER => org.decomp_cells += 1,
+                    _ => org.stem_cells += 1,
                 }
             }
-        }
-        if org.cell_count > 0 {
-            org.avg_bonds = bond_sum as f32 / org.cell_count as f32;
         }
         drop(data);
         staging.unmap();
@@ -1077,7 +979,7 @@ impl Simulation {
         Some((idx, cell, genome, org))
     }
 
-    /// Inspect the largest multicellular organism currently alive (useful for benchmark & close-up camera!).
+    /// Find an interesting multicellular organism (preferring multi-type differentiated organisms with swimmers/muscles!).
     pub fn find_largest_organism_center(
         &self,
         device: &wgpu::Device,
@@ -1098,40 +1000,75 @@ impl Simulation {
 
         let slice = staging.slice(..);
         let (tx, rx) = std::sync::mpsc::channel();
-        slice.map_async(wgpu::MapMode::Read, move |res| {
-            let _ = tx.send(res);
-        });
+        slice.map_async(wgpu::MapMode::Read, move |res| { let _ = tx.send(res); });
         device.poll(wgpu::Maintain::Wait);
         rx.recv().ok()?.ok()?;
 
         let data = slice.get_mapped_range();
         let cells: &[CellState] = bytemuck::cast_slice(&data);
 
-        let mut counts: std::collections::HashMap<u32, (u32, [f32; 2], u32)> =
+        // Track (cell_count, type_mask, sum_x, sum_y)
+        let mut map: std::collections::HashMap<u32, (u32, u32, f32, f32)> =
             std::collections::HashMap::new();
         for c in cells.iter() {
-            if c.alive != 1 {
-                continue;
-            }
+            if c.alive != 1 { continue; }
             let bc = (c.state_flags >> 8) & 15;
-            if bc == 0 {
-                continue;
-            }
-            let entry = counts.entry(c.organism_id).or_insert((0, c.pos, 0));
-            entry.0 += 1;
-            entry.2 += bc;
-            if bc >= 3 {
-                entry.1 = c.pos; // center camera on a dense core cell of the organism!
-            }
+            if bc == 0 { continue; }
+            let ct = (c.state_flags >> 4) & 15;
+            let e = map.entry(c.organism_id).or_insert((0, 0, 0.0, 0.0));
+            e.0 += 1;
+            e.1 |= 1u32 << ct;
+            e.2 += c.pos[0];
+            e.3 += c.pos[1];
         }
 
-        let best = counts
-            .into_iter()
-            .max_by_key(|(_, (cnt, _, bsum))| (*cnt, *bsum));
+        // Score favors distinct multi-type organisms (3..45 cells with diverse specialized cell types!)
+        let best = map.into_iter().max_by_key(|(_, (cnt, tmask, _, _))| {
+            let diversity = tmask.count_ones();
+            let size_score = (*cnt).min(40);
+            (diversity * 30 + size_score, *cnt)
+        });
         drop(data);
         staging.unmap();
 
-        best.map(|(org_id, (cnt, pos, _))| (pos, cnt, org_id))
+        best.map(|(org_id, (cnt, _, sx, sy))| ([sx / cnt as f32, sy / cnt as f32], cnt, org_id))
+    }
+
+    fn random_dev_mode(rng: &mut StdRng, force_viable_founder: bool) -> DevMode {
+        let ctype = if force_viable_founder {
+            // Mode 0 founders start as a viable self-bootstrapping cell (Stem, Photocyte, or Decomposer)
+            match rng.gen_range(0..3) {
+                0 => TYPE_STEM,
+                1 => TYPE_PHOTOCYTE,
+                _ => TYPE_DECOMPOSER,
+            }
+        } else {
+            // Modes 1..3 draw freely across ALL 5 discrete cell types (including Flagellocytes & Myocytes!)
+            rng.gen_range(0..5) as u32
+        };
+
+        let target_r = match ctype {
+            TYPE_STEM => rng.gen_range(4.6..8.2),
+            TYPE_PHOTOCYTE => rng.gen_range(3.6..6.4),
+            TYPE_DECOMPOSER => rng.gen_range(3.8..6.8),
+            TYPE_MYOCYTE => rng.gen_range(3.2..5.4),
+            _ => rng.gen_range(2.8..4.8), // sleek Flagellocyte
+        };
+
+        DevMode {
+            spec0: [
+                ctype as f32 + 0.5,
+                rng.gen_range(0..4) as f32 + 0.5,
+                rng.gen_range(0..4) as f32 + 0.5,
+                rng.gen_range(0.40..0.96),
+            ],
+            spec1: [
+                rng.gen_range(-std::f32::consts::PI..std::f32::consts::PI),
+                target_r,
+                rng.gen_range(0.95..2.05),
+                rng.gen_range(0.35..1.45),
+            ],
+        }
     }
 
     fn generate_primordial_soup(
@@ -1145,81 +1082,51 @@ impl Simulation {
         let mut free_list = vec![0u32; MAX_CELLS as usize];
 
         for i in 0..count as usize {
-            let mut bm = [
-                rng.gen_range(0.06f32..1.0).powf(1.3), // photo
-                rng.gen_range(0.06f32..1.0).powf(1.3), // chemo
-                rng.gen_range(0.05f32..0.9).powf(1.5), // motility/cilia
-                rng.gen_range(0.05f32..0.9).powf(1.5), // structural/storage
-            ];
-            let s: f32 = bm.iter().sum();
-            for v in &mut bm {
-                *v /= s;
-            }
-
             let g = Genome {
-                base_metab: bm,
-                reg_edge: [
-                    rng.gen_range(-1.0..1.0),
-                    rng.gen_range(-1.0..1.0),
-                    rng.gen_range(-0.6..1.1), // slight bias for outer cells to swim
-                    rng.gen_range(-1.1..0.6), // slight bias for core cells to store/grow
-                ],
-                reg_morph: [
-                    rng.gen_range(-0.9..0.9),
-                    rng.gen_range(-0.9..0.9),
-                    rng.gen_range(-0.9..0.9),
-                    rng.gen_range(-0.9..0.9),
-                ],
-                morpho_genes: [
-                    rng.gen_range(0.05..0.95), // max_size_norm (tiny up to giant stem cells!)
-                    rng.gen_range(0.05..0.95), // adhesion_prob
-                    rng.gen_range(0.0..1.0),   // max_bonds_norm (0..6)
-                    rng.gen_range(-1.0..1.0),  // split_angle (chains, spirals, rosettes)
-                ],
-                tissue_genes: [
-                    rng.gen_range(0.2..0.95), // bond_stiffness
-                    rng.gen_range(0.05..0.95), // crosslink_drive (sheets & rings!)
-                    rng.gen_range(0.2..0.95), // vascular_share
-                    rng.gen_range(0.1..0.9),  // spore_threshold
+                modes: [
+                    Self::random_dev_mode(&mut rng, true),
+                    Self::random_dev_mode(&mut rng, false),
+                    Self::random_dev_mode(&mut rng, false),
+                    Self::random_dev_mode(&mut rng, false),
                 ],
                 steer_w: [
-                    rng.gen_range(-1.4..1.4),
-                    rng.gen_range(-1.4..1.4),
-                    rng.gen_range(-1.0..1.0),
-                    rng.gen_range(-0.3..1.2), // collective heading alignment
+                    rng.gen_range(-0.4..2.0),  // light_steer
+                    rng.gen_range(-0.4..2.0),  // organic_steer
+                    rng.gen_range(-0.6..1.4),  // mineral_steer
+                    rng.gen_range(0.1..1.4),   // collective heading alignment
                 ],
-                behavior_w: [
-                    rng.gen_range(-1.0..1.0),
-                    rng.gen_range(-1.0..1.0),
-                    rng.gen_range(0.03..0.11), // mutation_rate
-                    rng.gen_range(-0.9..0.9),  // morphogen polarity step
+                tissue_w: [
+                    rng.gen_range(0.2..0.95),  // max_bonds_norm (1..5 bonds)
+                    rng.gen_range(0.05..0.85), // crosslink_drive
+                    rng.gen_range(0.45..0.98), // vascular_share
+                    rng.gen_range(0.04..0.12), // mutation_rate
                 ],
             };
 
-            let expr = express_phenotype(&g, 0, 0.5);
-            let tint = expressed_color(expr, 0.55);
+            let ctype0 = (g.modes[0].spec0[0].floor() as u32).min(4);
+            let tint = cell_type_pigment(ctype0);
             let angle = rng.gen_range(0.0..std::f32::consts::TAU);
-            let init_r = 2.4 + g.morpho_genes[0] * 2.2;
+            let init_r = (g.modes[0].spec1[1] * 0.78).clamp(2.4, 6.2);
 
-            // Uniform random point strictly inside the circular glass Petri dish
-            let r_dish = (DISH_RADIUS - 28.0) * rng.gen_range(0.0f32..1.0f32).sqrt();
+            let r_dish = (DISH_RADIUS - 32.0) * rng.gen_range(0.0f32..1.0f32).sqrt();
             let theta_dish = rng.gen_range(0.0..std::f32::consts::TAU);
             let px = DISH_CENTER[0] + r_dish * theta_dish.cos();
             let py = DISH_CENTER[1] + r_dish * theta_dish.sin();
 
+            let state_flags = (ctype0 & 15) << 4; // mode 0, 0 bonds
             genomes[i] = g;
             cells[i] = CellState {
                 pos: [px, py],
-                vel: [angle.cos() * 2.0, angle.sin() * 2.0],
+                vel: [angle.cos() * 1.5, angle.sin() * 1.5],
                 angle,
                 radius: init_r,
-                energy: rng.gen_range(1.1..2.4),
-                age: rng.gen_range(0.0..12.0),
+                energy: rng.gen_range(1.4..2.6),
+                age: rng.gen_range(0.0..10.0),
                 alive: 1,
                 generation: 1,
                 organism_id: (i as u32).wrapping_mul(2654435761).wrapping_add(17),
-                state_flags: 0,
-                morph: [0.5, 0.0, 0.0, expr[2]],
+                state_flags,
+                morph: [0.0, 0.0, 0.0, rng.gen_range(0.15..0.85)],
                 color_tint: tint,
             };
         }
@@ -1251,13 +1158,14 @@ impl Simulation {
                 let nx = rx / DISH_RADIUS;
                 let ny = ry / DISH_RADIUS;
                 let proj = nx * lx + ny * ly;
-                let t = ((proj + 0.82) / (0.72 + 0.82)).clamp(0.0, 1.0);
+                let t = ((proj + 0.88) / (0.72 + 0.88)).clamp(0.0, 1.0);
                 let light =
-                    (t * t * (3.0 - 2.0 * t) * 0.92 + 0.08) * (1.0 - (nx * nx + ny * ny) * 0.14);
+                    (t * t * (3.0 - 2.0 * t) * 0.88 + 0.12) * (1.0 - (nx * nx + ny * ny) * 0.12);
 
-                // Fixed finite conserved initial minerals & organic broth inside the sealed dish
-                let minerals = 0.58;
-                let organics = 0.24;
+                // Realistic open-water finite broth (~42,000 conserved mass -> 80-85% open water with rich 8-30 cell creatures!)
+                let floc = ((wx * 0.011).sin() * (wy * 0.013).cos() * 0.5 + 0.5).powf(2.0);
+                let minerals = 0.145;
+                let organics = 0.035 + floc * 0.085;
                 fields[(y * FIELD_RES + x) as usize] = [light, minerals, organics, 0.0];
             }
         }

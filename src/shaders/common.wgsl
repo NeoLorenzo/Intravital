@@ -1,38 +1,48 @@
-// Shared WGSL structs, circular Petri dish geometry, gene regulation, and closed-mass helpers.
+// Shared WGSL structs & helpers for Primordial Phase 3:
+// - 5 Discrete strictly specialized cell types (Photocyte, Flagellocyte, Myocyte, Decomposer, Stem)
+// - 4-Mode Developmental State Machine DNA
+// - Sealed Circular Glass Petri Dish + Closed Conservation of Matter + 2D Micro-Fluid Field
 
 const INVALID_CELL: u32 = 0xFFFFFFFFu;
 const MAX_BONDS: u32 = 6u;
 const FLAG_WANT_DIVIDE: u32 = 1u;
 const FLAG_SPORE_BUD: u32 = 2u;
-const FLAG_PHOTO_ACTIVE: u32 = 4u;
-const FLAG_VASCULAR_IN: u32 = 8u;
-const FP_SCALE: f32 = 16384.0; // High-precision fixed-point for exact closed-dish mass conservation
+const FLAG_ACTIVE: u32 = 4u;
+const FP_SCALE: f32 = 16384.0;
+const FLUID_FP_SCALE: f32 = 1024.0;
+
+const TYPE_PHOTOCYTE: u32 = 0u;
+const TYPE_FLAGELLOCYTE: u32 = 1u;
+const TYPE_MYOCYTE: u32 = 2u;
+const TYPE_DECOMPOSER: u32 = 3u;
+const TYPE_STEM: u32 = 4u;
 
 struct CellState {
     pos: vec2<f32>,
     vel: vec2<f32>,
     angle: f32,
     radius: f32,
-    energy: f32, // Conserved cellular biomass/carbon
+    energy: f32,
     age: f32,
 
     alive: u32,
     generation: u32,
     organism_id: u32,
-    state_flags: u32,
+    state_flags: u32, // [0..4]=flags, [4..8]=cell_type, [8..12]=bond_count, [12..14]=dev_mode
 
-    morph: vec4<f32>,      // x=morph_a, y=morph_b, z=net_energy_flow, w=expressed_motility
-    color_tint: vec4<f32>, // rgb=live expressed color, a=metabolic activity
+    morph: vec4<f32>,      // x=morph_phase, y=contraction (-1..1), z=vasc_flow, w=z_depth
+    color_tint: vec4<f32>, // rgb=natural biological pigment, a=metabolic activity
+};
+
+struct DevMode {
+    spec0: vec4<f32>, // cell_type_f, next_self_mode, child_mode, stay_bonded_prob
+    spec1: vec4<f32>, // split_angle, target_radius, split_mass, osc_freq_or_stiff
 };
 
 struct Genome {
-    base_metab: vec4<f32>,   // photo (autotroph), chemo (decomposer), motility (cilia), structural_storage
-    reg_edge: vec4<f32>,     // edge-vs-core regulation
-    reg_morph: vec4<f32>,    // head-to-tail morphogen A regulation
-    morpho_genes: vec4<f32>, // max_size_norm, adhesion_prob, max_bonds_norm, split_angle
-    tissue_genes: vec4<f32>, // bond_stiffness, crosslink_drive, vascular_share, spore_threshold
-    steer_w: vec4<f32>,      // light_side, organic_side, mineral_or_pher_side, neighbor_align
-    behavior_w: vec4<f32>,   // thrust_light, thrust_organic, mutation_rate, morph_polarity
+    modes: array<DevMode, 4>,
+    steer_w: vec4<f32>,  // light_steer, organic_steer, mineral_steer, align_weight
+    tissue_w: vec4<f32>, // max_bonds_norm, crosslink_drive, vascular_share, mutation_rate
 };
 
 struct BondList {
@@ -50,7 +60,7 @@ struct SimParams {
     max_cells: u32,
     grid_dim: u32,
     field_res: u32,
-    day_night_cycle: u32,
+    fluid_res: u32,
 
     light_intensity: f32,
     lamp_angle: f32,
@@ -64,9 +74,9 @@ struct SimParams {
 
     brush_pos_rad_str: vec4<f32>,
     brush_mode: u32,
+    day_night_cycle: u32,
     selected_cell: u32,
     selected_organism: u32,
-    _pad1: u32,
 };
 
 struct StatsGpu {
@@ -77,18 +87,18 @@ struct StatsGpu {
 
     bonded_cells: atomic<u32>,
     total_bonds_x2: atomic<u32>,
-    giant_cells: atomic<u32>,
-    multi_core_cells: atomic<u32>,
-
-    sum_radius_fp: atomic<u32>,
     sum_biomass_fp: atomic<u32>,
     sum_minerals_fp: atomic<u32>,
-    sum_organics_fp: atomic<u32>,
 
-    sum_photo_fp: atomic<u32>,
-    sum_chemo_fp: atomic<u32>,
-    sum_motil_fp: atomic<u32>,
-    sum_store_fp: atomic<u32>,
+    sum_organics_fp: atomic<u32>,
+    count_photo: atomic<u32>,
+    count_flag: atomic<u32>,
+    count_myo: atomic<u32>,
+
+    count_decomp: atomic<u32>,
+    count_stem: atomic<u32>,
+    giant_cells: atomic<u32>,
+    _pad: atomic<u32>,
 };
 
 fn pcg_hash(v_in: u32) -> u32 {
@@ -106,6 +116,14 @@ fn rand_normal(seed: ptr<function, u32>) -> f32 {
     let u = rand01(seed) + rand01(seed) + rand01(seed) + rand01(seed) - 2.0;
     return u * 1.7320508;
 }
+
+fn pack_state_flags(flags: u32, ctype: u32, bcount: u32, dmode: u32) -> u32 {
+    return (flags & 15u) | ((ctype & 15u) << 4u) | ((bcount & 15u) << 8u) | ((dmode & 3u) << 12u);
+}
+
+fn unpack_cell_type(sf: u32) -> u32 { return (sf >> 4u) & 15u; }
+fn unpack_bond_count(sf: u32) -> u32 { return (sf >> 8u) & 15u; }
+fn unpack_dev_mode(sf: u32) -> u32 { return (sf >> 12u) & 3u; }
 
 fn dish_center_vec(ws: f32) -> vec2<f32> {
     return vec2<f32>(ws * 0.5, ws * 0.5);
@@ -128,40 +146,35 @@ fn pixel_inside_dish(gx: i32, gy: i32, res: i32, ws: f32, dish_r: f32) -> bool {
     return dot(d, d) <= dish_r * dish_r;
 }
 
-// Target mature radius from genome [2.5 .. 9.8]
-fn cell_target_max_radius(g: Genome, expr_store: f32) -> f32 {
-    let base_r = mix(2.5, 8.0, clamp(g.morpho_genes.x, 0.0, 1.0));
-    return base_r + expr_store * 1.8;
-}
-
-// Biomass capacity scales with cell size & storage expression
-fn cell_energy_capacity(g: Genome, expr_store: f32) -> f32 {
-    let r_max = cell_target_max_radius(g, expr_store);
-    let size_area = (r_max / 3.5) * (r_max / 3.5);
-    return (1.45 + 1.35 * expr_store) * (0.45 + 0.55 * size_area);
-}
-
 fn cell_max_bonds(g: Genome) -> u32 {
-    return u32(clamp(round(g.morpho_genes.z * 6.0), 0.0, 6.0));
+    return u32(clamp(round(g.tissue_w.x * 5.0), 0.0, 6.0));
 }
 
-fn express_phenotype(g: Genome, bond_count: u32, morph_a: f32) -> vec4<f32> {
-    let edge_sig = 1.0 - f32(bond_count) * 0.45;
-    let morph_sig = (morph_a - 0.5) * 2.0;
-    var e = g.base_metab + g.reg_edge * (edge_sig * 0.55) + g.reg_morph * (morph_sig * 0.45);
-    e = max(e, vec4<f32>(0.02));
-    let s = e.x + e.y + e.z + e.w;
-    return e / max(s, 0.001);
+fn mode_cell_type(m: DevMode) -> u32 {
+    return u32(clamp(floor(m.spec0.x), 0.0, 4.0));
 }
 
-fn expressed_to_color(expr: vec4<f32>, activity: f32) -> vec4<f32> {
-    let col = clamp(
-        vec3<f32>(0.10, 0.94, 0.52) * expr.x + // Emerald chlorophyll (Autotroph/Photo)
-        vec3<f32>(0.98, 0.68, 0.16) * expr.y + // Warm amber (Decomposer/Chemo)
-        vec3<f32>(0.24, 0.88, 1.00) * expr.z + // Electric cyan (Cilia/Motile)
-        vec3<f32>(0.72, 0.46, 0.98) * expr.w,  // Luminous violet-pearl (Core/Storage)
-        vec3<f32>(0.05),
-        vec3<f32>(1.0)
-    );
+fn cell_capacity_for_mode(m: DevMode) -> f32 {
+    let ctype = mode_cell_type(m);
+    let r = clamp(m.spec1.y, 2.5, 8.8);
+    let area = (r / 3.5) * (r / 3.5);
+    let stem_bonus = select(1.0, 1.75, ctype == TYPE_STEM);
+    return max(m.spec1.z, 1.15) * (0.45 + 0.55 * area) * stem_bonus;
+}
+
+// Natural biological microscope pigments (no neon!)
+fn type_to_pigment(ctype: u32, activity: f32) -> vec4<f32> {
+    var col = vec3<f32>(0.62, 0.62, 0.58);
+    if (ctype == TYPE_PHOTOCYTE) {
+        col = vec3<f32>(0.34, 0.54, 0.28); // Natural olive chlorophyll
+    } else if (ctype == TYPE_FLAGELLOCYTE) {
+        col = vec3<f32>(0.54, 0.64, 0.68); // Translucent cool glass-teal
+    } else if (ctype == TYPE_MYOCYTE) {
+        col = vec3<f32>(0.68, 0.46, 0.42); // Subtle warm muscular ochre-rose
+    } else if (ctype == TYPE_DECOMPOSER) {
+        col = vec3<f32>(0.68, 0.55, 0.34); // Warm organic amber-sienna
+    } else {
+        col = vec3<f32>(0.65, 0.64, 0.59); // Milky ivory stem cell
+    }
     return vec4<f32>(col, clamp(activity, 0.0, 1.0));
 }

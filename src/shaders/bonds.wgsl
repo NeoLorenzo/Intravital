@@ -26,7 +26,7 @@ fn bond_propose(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (c.alive != 1u) { return; }
 
     let g = genomes[idx];
-    if (g.tissue_genes.y < 0.25) { return; }
+    if (g.tissue_w.y < 0.35) { return; }
     let max_b = cell_max_bonds(g);
     let my_b = bonds[idx];
     if (my_b.count >= max_b || my_b.count >= MAX_BONDS) { return; }
@@ -58,14 +58,14 @@ fn bond_propose(@builtin(global_invocation_id) gid: vec3<u32>) {
                 if (cj.alive != 1u || cj.organism_id != c.organism_id) { continue; }
 
                 let gj = genomes[j];
-                if (gj.tissue_genes.y < 0.25) { continue; }
+                if (gj.tissue_w.y < 0.35) { continue; }
                 let jb = bonds[j];
                 if (jb.count >= cell_max_bonds(gj) || jb.count >= MAX_BONDS) { continue; }
                 if (already_bonded(my_b, j)) { continue; }
 
                 let d = cj.pos - c.pos;
                 let d2 = dot(d, d);
-                let max_d = (c.radius + cj.radius) * 1.48;
+                let max_d = (c.radius + cj.radius) * 1.42;
                 if (d2 < max_d * max_d && d2 < best_d2) {
                     best_d2 = d2;
                     best_j = j;

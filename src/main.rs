@@ -13,47 +13,42 @@ fn main() {
 
     let args: Vec<String> = std::env::args().collect();
     let mut bench_ticks: Option<u32> = None;
-    let mut initial_cells: u32 = 16_000;
+    let mut initial_cells: u32 = 3_200;
     let mut seed: u64 = 42;
     let mut screenshot_path: Option<String> = None;
     let mut closeup_path: Option<String> = None;
+    let mut darkfield_path: Option<String> = None;
 
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
             "--bench" => {
                 i += 1;
-                if i < args.len() {
-                    bench_ticks = args[i].parse().ok();
-                }
+                if i < args.len() { bench_ticks = args[i].parse().ok(); }
             }
             "--initial" => {
                 i += 1;
                 if i < args.len() {
-                    if let Ok(v) = args[i].parse() {
-                        initial_cells = v;
-                    }
+                    if let Ok(v) = args[i].parse() { initial_cells = v; }
                 }
             }
             "--seed" => {
                 i += 1;
                 if i < args.len() {
-                    if let Ok(v) = args[i].parse() {
-                        seed = v;
-                    }
+                    if let Ok(v) = args[i].parse() { seed = v; }
                 }
             }
             "--screenshot" => {
                 i += 1;
-                if i < args.len() {
-                    screenshot_path = Some(args[i].clone());
-                }
+                if i < args.len() { screenshot_path = Some(args[i].clone()); }
             }
             "--closeup" => {
                 i += 1;
-                if i < args.len() {
-                    closeup_path = Some(args[i].clone());
-                }
+                if i < args.len() { closeup_path = Some(args[i].clone()); }
+            }
+            "--darkfield" => {
+                i += 1;
+                if i < args.len() { darkfield_path = Some(args[i].clone()); }
             }
             _ => {}
         }
@@ -61,7 +56,7 @@ fn main() {
     }
 
     if let Some(ticks) = bench_ticks {
-        run_headless_bench(ticks, initial_cells, seed, screenshot_path, closeup_path);
+        run_headless_bench(ticks, initial_cells, seed, screenshot_path, closeup_path, darkfield_path);
     } else if let Err(e) = app::App::new(initial_cells, seed).run() {
         eprintln!("Primordial error: {e}");
         std::process::exit(1);
@@ -74,6 +69,7 @@ fn run_headless_bench(
     seed: u64,
     screenshot_path: Option<String>,
     closeup_path: Option<String>,
+    darkfield_path: Option<String>,
 ) {
     let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
         backends: wgpu::Backends::PRIMARY,
@@ -109,8 +105,9 @@ fn run_headless_bench(
     let s0 = sim.read_stats(&device, &queue, true);
     let initial_mass = s0.total_mass;
     println!(
-        "Tick     0 | cells={:6} | multi={:5.1}% | MASS={:9.1} (Bio={:7.1} Org={:7.1} Min={:8.1}) | drift=+0.00%",
+        "Tick     0 | cells={:5} | multi={:5.1}% | MASS={:8.1} (Bio={:7.1} Org={:6.1} Min={:7.1}) | P:{} F:{} M:{} D:{} S:{}",
         s0.live_count, 0.0, s0.total_mass, s0.total_biomass, s0.total_organics, s0.total_minerals,
+        s0.count_photo, s0.count_flag, s0.count_myo, s0.count_decomp, s0.count_stem,
     );
 
     let sample_interval = (ticks / 8).clamp(50, 500);
@@ -123,27 +120,25 @@ fn run_headless_bench(
         let s = sim.read_stats(&device, &queue, true);
         let mpct = if s.live_count > 0 {
             (s.bonded_cells as f32 / s.live_count as f32) * 100.0
-        } else {
-            0.0
-        };
+        } else { 0.0 };
         let drift_pct = ((s.total_mass - initial_mass) / initial_mass.max(1.0)) * 100.0;
         println!(
-            "Tick {:5} | cells={:6} | multi={:5.1}% (bonds={:5} core={:4} giants={:4}) | MASS={:9.1} (Bio={:7.1} Org={:7.1} Min={:8.1}) | drift={:+.2}% | P={:.2} C={:.2} M={:.2} S={:.2}",
+            "Tick {:5} | cells={:5} | multi={:5.1}% (bonds={:5}) | MASS={:8.1} (Bio={:7.1} Org={:6.1} Min={:7.1}) drift={:+.2}% | P:{} F:{} M:{} D:{} S:{} | gen={}",
             done,
             s.live_count,
             mpct,
             s.total_bonds,
-            s.multi_core_cells,
-            s.giant_cells,
             s.total_mass,
             s.total_biomass,
             s.total_organics,
             s.total_minerals,
             drift_pct,
-            s.avg_photo,
-            s.avg_chemo,
-            s.avg_motil,
-            s.avg_store,
+            s.count_photo,
+            s.count_flag,
+            s.count_myo,
+            s.count_decomp,
+            s.count_stem,
+            s.max_generation,
         );
     }
     device.poll(wgpu::Maintain::Wait);
@@ -157,63 +152,87 @@ fn run_headless_bench(
         ticks as f64 / elapsed.max(1e-6)
     );
 
-    if let Some((pos, count, org_id)) = sim.find_largest_organism_center(&device, &queue) {
-        println!(
-            "Largest multicellular organism: org_id={org_id}, {count} bonded cells at ({:.1}, {:.1})",
-            pos[0], pos[1]
-        );
+    let focus = sim
+        .find_largest_organism_center(&device, &queue)
+        .map(|(pos, count, org_id)| {
+            println!("Featured multicellular organism: org_id={org_id}, {count} bonded cells at ({:.1}, {:.1})", pos[0], pos[1]);
+            pos
+        })
+        .unwrap_or(DISH_CENTER);
 
-        if screenshot_path.is_some() || closeup_path.is_some() {
-            let renderer = MicroscopeRenderer::new(&device, &sim, wgpu::TextureFormat::Rgba8Unorm);
+    if screenshot_path.is_some() || closeup_path.is_some() || darkfield_path.is_some() {
+        let mut renderer = MicroscopeRenderer::new(&device, &sim, wgpu::TextureFormat::Rgba8Unorm, 1600, 1000);
 
-            if let Some(path) = screenshot_path {
-                // Full zoomed-out shot showing the ENTIRE circular glass Petri dish on the microscope stage!
-                let cam = CameraUniforms {
-                    center: DISH_CENTER,
-                    viewport: [1600.0, 1000.0],
-                    zoom: 0.45,
-                    world_size: WORLD_SIZE,
-                    dish_radius: DISH_RADIUS,
-                    time: sim.params.time,
-                    lens_mode: 0,
-                    field_res: FIELD_RES,
-                    selected_cell: INVALID_CELL,
-                    selected_organism: INVALID_CELL,
-                    show_fields: 1.0,
-                    glow_intensity: 1.1,
-                    show_bonds: 1.1,
-                    brush_active: 0.0,
-                    brush_pos_rad: [0.0, 0.0, 0.0, sim.params.lamp_angle],
-                };
-                renderer
-                    .render_to_png(&device, &queue, &sim, &cam, 1600, 1000, &path)
-                    .expect("macro screenshot failed");
-                println!("Saved full circular Petri dish render -> {path}");
-            }
+        if let Some(path) = screenshot_path {
+            let cam = CameraUniforms {
+                center: DISH_CENTER,
+                viewport: [1600.0, 1000.0],
+                zoom: 0.45,
+                world_size: WORLD_SIZE,
+                dish_radius: DISH_RADIUS,
+                time: sim.params.time,
+                lens_mode: 0, // DIC Brightfield whole Petri dish!
+                field_res: FIELD_RES,
+                fluid_res: FLUID_RES,
+                selected_cell: INVALID_CELL,
+                selected_organism: INVALID_CELL,
+                show_fields: 1.0,
+                optical_contrast: 1.05,
+                brush_active: 0.0,
+                brush_pos_rad: [0.0, 0.0, 0.0, sim.params.lamp_angle],
+            };
+            renderer
+                .render_to_png(&device, &queue, &sim, &cam, 1600, 1000, &path)
+                .expect("macro screenshot failed");
+            println!("Saved DIC full Petri dish render -> {path}");
+        }
 
-            if let Some(path) = closeup_path {
-                let cam = CameraUniforms {
-                    center: pos,
-                    viewport: [1600.0, 1000.0],
-                    zoom: 5.8,
-                    world_size: WORLD_SIZE,
-                    dish_radius: DISH_RADIUS,
-                    time: sim.params.time,
-                    lens_mode: 0,
-                    field_res: FIELD_RES,
-                    selected_cell: INVALID_CELL,
-                    selected_organism: INVALID_CELL,
-                    show_fields: 1.0,
-                    glow_intensity: 1.08,
-                    show_bonds: 1.15,
-                    brush_active: 0.0,
-                    brush_pos_rad: [0.0, 0.0, 0.0, sim.params.lamp_angle],
-                };
-                renderer
-                    .render_to_png(&device, &queue, &sim, &cam, 1600, 1000, &path)
-                    .expect("closeup screenshot failed");
-                println!("Saved close-up organism render -> {path}");
-            }
+        if let Some(path) = closeup_path {
+            let cam = CameraUniforms {
+                center: focus,
+                viewport: [1600.0, 1000.0],
+                zoom: 6.8,
+                world_size: WORLD_SIZE,
+                dish_radius: DISH_RADIUS,
+                time: sim.params.time,
+                lens_mode: 0, // DIC Brightfield close-up!
+                field_res: FIELD_RES,
+                fluid_res: FLUID_RES,
+                selected_cell: INVALID_CELL,
+                selected_organism: INVALID_CELL,
+                show_fields: 1.0,
+                optical_contrast: 1.15,
+                brush_active: 0.0,
+                brush_pos_rad: [0.0, 0.0, 0.0, sim.params.lamp_angle],
+            };
+            renderer
+                .render_to_png(&device, &queue, &sim, &cam, 1600, 1000, &path)
+                .expect("closeup screenshot failed");
+            println!("Saved DIC close-up organism render -> {path}");
+        }
+
+        if let Some(path) = darkfield_path {
+            let cam = CameraUniforms {
+                center: focus,
+                viewport: [1600.0, 1000.0],
+                zoom: 6.8,
+                world_size: WORLD_SIZE,
+                dish_radius: DISH_RADIUS,
+                time: sim.params.time,
+                lens_mode: 2, // Real Optical Darkfield close-up!
+                field_res: FIELD_RES,
+                fluid_res: FLUID_RES,
+                selected_cell: INVALID_CELL,
+                selected_organism: INVALID_CELL,
+                show_fields: 1.0,
+                optical_contrast: 1.15,
+                brush_active: 0.0,
+                brush_pos_rad: [0.0, 0.0, 0.0, sim.params.lamp_angle],
+            };
+            renderer
+                .render_to_png(&device, &queue, &sim, &cam, 1600, 1000, &path)
+                .expect("darkfield screenshot failed");
+            println!("Saved Real Darkfield close-up render -> {path}");
         }
     }
 }

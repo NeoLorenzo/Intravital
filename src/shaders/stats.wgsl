@@ -1,4 +1,4 @@
-// Sealed Petri Dish GPU Telemetry & Exact Closed-Mass Balance Reduction (64 bytes).
+// Phase 3 GPU Telemetry & Exact Closed-Mass Balance Reduction (64 bytes).
 
 @group(0) @binding(0) var<uniform> params: SimParams;
 @group(0) @binding(1) var<storage, read> cells: array<CellState>;
@@ -12,16 +12,15 @@ fn stats_clear() {
     atomicStore(&stats.max_generation, 0u);
     atomicStore(&stats.bonded_cells, 0u);
     atomicStore(&stats.total_bonds_x2, 0u);
-    atomicStore(&stats.giant_cells, 0u);
-    atomicStore(&stats.multi_core_cells, 0u);
-    atomicStore(&stats.sum_radius_fp, 0u);
     atomicStore(&stats.sum_biomass_fp, 0u);
     atomicStore(&stats.sum_minerals_fp, 0u);
     atomicStore(&stats.sum_organics_fp, 0u);
-    atomicStore(&stats.sum_photo_fp, 0u);
-    atomicStore(&stats.sum_chemo_fp, 0u);
-    atomicStore(&stats.sum_motil_fp, 0u);
-    atomicStore(&stats.sum_store_fp, 0u);
+    atomicStore(&stats.count_photo, 0u);
+    atomicStore(&stats.count_flag, 0u);
+    atomicStore(&stats.count_myo, 0u);
+    atomicStore(&stats.count_decomp, 0u);
+    atomicStore(&stats.count_stem, 0u);
+    atomicStore(&stats.giant_cells, 0u);
 }
 
 @compute @workgroup_size(1)
@@ -37,9 +36,8 @@ fn stats_reduce_cells(@builtin(global_invocation_id) gid: vec3<u32>) {
     let c = cells[idx];
     if (c.alive != 1u) { return; }
 
-    let g = genomes[idx];
-    let bcount = (c.state_flags >> 8u) & 15u;
-    let expr = express_phenotype(g, bcount, c.morph.x);
+    let bcount = unpack_bond_count(c.state_flags);
+    let ctype = unpack_cell_type(c.state_flags);
 
     atomicAdd(&stats.live_count, 1u);
     atomicMax(&stats.max_generation, c.generation);
@@ -47,19 +45,17 @@ fn stats_reduce_cells(@builtin(global_invocation_id) gid: vec3<u32>) {
         atomicAdd(&stats.bonded_cells, 1u);
         atomicAdd(&stats.total_bonds_x2, bcount);
     }
-    if (bcount >= 3u) {
-        atomicAdd(&stats.multi_core_cells, 1u);
-    }
-    if (c.radius > 5.2) {
+    if (c.radius > 5.0) {
         atomicAdd(&stats.giant_cells, 1u);
     }
 
-    atomicAdd(&stats.sum_radius_fp, u32(clamp(round(c.radius * 64.0), 0.0, 65535.0)));
+    if (ctype == TYPE_PHOTOCYTE) { atomicAdd(&stats.count_photo, 1u); }
+    else if (ctype == TYPE_FLAGELLOCYTE) { atomicAdd(&stats.count_flag, 1u); }
+    else if (ctype == TYPE_MYOCYTE) { atomicAdd(&stats.count_myo, 1u); }
+    else if (ctype == TYPE_DECOMPOSER) { atomicAdd(&stats.count_decomp, 1u); }
+    else { atomicAdd(&stats.count_stem, 1u); }
+
     atomicAdd(&stats.sum_biomass_fp, u32(clamp(round(c.energy * 64.0), 0.0, 65535.0)));
-    atomicAdd(&stats.sum_photo_fp, u32(clamp(round(expr.x * 1024.0), 0.0, 1024.0)));
-    atomicAdd(&stats.sum_chemo_fp, u32(clamp(round(expr.y * 1024.0), 0.0, 1024.0)));
-    atomicAdd(&stats.sum_motil_fp, u32(clamp(round(expr.z * 1024.0), 0.0, 1024.0)));
-    atomicAdd(&stats.sum_store_fp, u32(clamp(round(expr.w * 1024.0), 0.0, 1024.0)));
 }
 
 @compute @workgroup_size(16, 16)

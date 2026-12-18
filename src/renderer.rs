@@ -2,12 +2,27 @@ use crate::sim::Simulation;
 use crate::types::*;
 use wgpu::util::DeviceExt;
 
+struct OpticalTargets {
+    width: u32,
+    height: u32,
+    _thick_tex: wgpu::Texture,
+    thick_view: wgpu::TextureView,
+    _int_tex: wgpu::Texture,
+    int_view: wgpu::TextureView,
+    _depth_tex: wgpu::Texture,
+    depth_view: wgpu::TextureView,
+    comp_bgs: [wgpu::BindGroup; 2], // matches sim.ping
+}
+
 pub struct MicroscopeRenderer {
     cam_buf: wgpu::Buffer,
-    bg_pipeline: wgpu::RenderPipeline,
-    bond_pipeline: wgpu::RenderPipeline,
-    cell_pipeline: wgpu::RenderPipeline,
-    bind_groups: [wgpu::BindGroup; 2], // matches sim.ping (0 => *_a, 1 => *_b)
+    thick_cell_pipe: wgpu::RenderPipeline,
+    thick_bond_pipe: wgpu::RenderPipeline,
+    voronoi_cell_pipe: wgpu::RenderPipeline,
+    comp_pipe: wgpu::RenderPipeline,
+    gbuf_bgs: [wgpu::BindGroup; 2], // matches sim.ping
+    bgl_comp: wgpu::BindGroupLayout,
+    targets: OpticalTargets,
     pub target_format: wgpu::TextureFormat,
 }
 
@@ -16,21 +31,23 @@ impl MicroscopeRenderer {
         device: &wgpu::Device,
         sim: &Simulation,
         target_format: wgpu::TextureFormat,
+        width: u32,
+        height: u32,
     ) -> Self {
         let init_cam = CameraUniforms {
             center: DISH_CENTER,
-            viewport: [1280.0, 800.0],
-            zoom: 0.42,
+            viewport: [width.max(1) as f32, height.max(1) as f32],
+            zoom: 0.44,
             world_size: WORLD_SIZE,
             dish_radius: DISH_RADIUS,
             time: 0.0,
-            lens_mode: 0,
+            lens_mode: 0, // Default: Real DIC (Differential Interference Contrast) brightfield!
             field_res: FIELD_RES,
+            fluid_res: FLUID_RES,
             selected_cell: INVALID_CELL,
             selected_organism: INVALID_CELL,
             show_fields: 1.0,
-            glow_intensity: 1.0,
-            show_bonds: 1.0,
+            optical_contrast: 1.0,
             brush_active: 0.0,
             brush_pos_rad: [0.0, 0.0, 0.0, -0.65],
         };
@@ -42,14 +59,21 @@ impl MicroscopeRenderer {
         });
 
         let common = include_str!("shaders/common.wgsl");
-        let render_src = format!("{common}\n{}", include_str!("shaders/render.wgsl"));
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("microscope_render_shader"),
-            source: wgpu::ShaderSource::Wgsl(render_src.into()),
+        let gbuf_src = format!("{common}\n{}", include_str!("shaders/render_gbuf.wgsl"));
+        let comp_src = format!("{common}\n{}", include_str!("shaders/render_composite.wgsl"));
+
+        let gbuf_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("render_gbuf_shader"),
+            source: wgpu::ShaderSource::Wgsl(gbuf_src.into()),
+        });
+        let comp_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("render_comp_shader"),
+            source: wgpu::ShaderSource::Wgsl(comp_src.into()),
         });
 
-        let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("bgl_render"),
+        // G-Buffer bind group layout (cam + cells + genomes + bonds)
+        let bgl_gbuf = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("bgl_gbuf"),
             entries: &[
                 wgpu::BindGroupLayoutEntry {
                     binding: 0,
@@ -63,7 +87,7 @@ impl MicroscopeRenderer {
                 },
                 wgpu::BindGroupLayoutEntry {
                     binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    visibility: wgpu::ShaderStages::VERTEX,
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Storage { read_only: true },
                         has_dynamic_offset: false,
@@ -91,9 +115,26 @@ impl MicroscopeRenderer {
                     },
                     count: None,
                 },
+            ],
+        });
+
+        // Composite bind group layout (cam + fields + fluid + opt_thickness + opt_interior)
+        let bgl_comp = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("bgl_comp"),
+            entries: &[
                 wgpu::BindGroupLayoutEntry {
-                    binding: 4,
-                    visibility: wgpu::ShaderStages::VERTEX,
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Storage { read_only: true },
                         has_dynamic_offset: false,
@@ -101,27 +142,159 @@ impl MicroscopeRenderer {
                     },
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
             ],
         });
 
-        let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("pl_render"),
-            bind_group_layouts: &[&bgl],
+        let pl_gbuf = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("pl_gbuf"),
+            bind_group_layouts: &[&bgl_gbuf],
+            push_constant_ranges: &[],
+        });
+        let pl_comp = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("pl_comp"),
+            bind_group_layouts: &[&bgl_comp],
             push_constant_ranges: &[],
         });
 
-        let bg_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("bg_render_pipeline"),
-            layout: Some(&pl),
+        let additive_blend = wgpu::BlendState {
+            color: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::One,
+                dst_factor: wgpu::BlendFactor::One,
+                operation: wgpu::BlendOperation::Add,
+            },
+            alpha: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::One,
+                dst_factor: wgpu::BlendFactor::One,
+                operation: wgpu::BlendOperation::Add,
+            },
+        };
+
+        let thick_cell_pipe = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("thick_cell_pipe"),
+            layout: Some(&pl_gbuf),
             vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_bg"),
+                module: &gbuf_shader,
+                entry_point: Some("vs_thick_cell"),
                 buffers: &[],
                 compilation_options: Default::default(),
             },
             fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_bg"),
+                module: &gbuf_shader,
+                entry_point: Some("fs_thick_cell"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: wgpu::TextureFormat::Rgba16Float,
+                    blend: Some(additive_blend),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview: None,
+            cache: None,
+        });
+
+        let thick_bond_pipe = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("thick_bond_pipe"),
+            layout: Some(&pl_gbuf),
+            vertex: wgpu::VertexState {
+                module: &gbuf_shader,
+                entry_point: Some("vs_thick_bond"),
+                buffers: &[],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &gbuf_shader,
+                entry_point: Some("fs_thick_bond"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: wgpu::TextureFormat::Rgba16Float,
+                    blend: Some(additive_blend),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview: None,
+            cache: None,
+        });
+
+        let voronoi_cell_pipe = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("voronoi_cell_pipe"),
+            layout: Some(&pl_gbuf),
+            vertex: wgpu::VertexState {
+                module: &gbuf_shader,
+                entry_point: Some("vs_voronoi_cell"),
+                buffers: &[],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &gbuf_shader,
+                entry_point: Some("fs_voronoi_cell"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: wgpu::TextureFormat::Rgba16Float,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: wgpu::TextureFormat::Depth32Float,
+                depth_write_enabled: true,
+                depth_compare: wgpu::CompareFunction::Less,
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample: wgpu::MultisampleState::default(),
+            multiview: None,
+            cache: None,
+        });
+
+        let comp_pipe = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("comp_pipe"),
+            layout: Some(&pl_comp),
+            vertex: wgpu::VertexState {
+                module: &comp_shader,
+                entry_point: Some("vs_comp"),
+                buffers: &[],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &comp_shader,
+                entry_point: Some("fs_comp"),
                 targets: &[Some(wgpu::ColorTargetState {
                     format: target_format,
                     blend: None,
@@ -136,67 +309,100 @@ impl MicroscopeRenderer {
             cache: None,
         });
 
-        let bond_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("bond_render_pipeline"),
-            layout: Some(&pl),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_bond"),
-                buffers: &[],
-                compilation_options: Default::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_bond"),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: target_format,
-                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-                compilation_options: Default::default(),
-            }),
-            primitive: wgpu::PrimitiveState::default(),
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview: None,
-            cache: None,
-        });
-
-        let cell_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("cell_render_pipeline"),
-            layout: Some(&pl),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_cell"),
-                buffers: &[],
-                compilation_options: Default::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_cell"),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: target_format,
-                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-                compilation_options: Default::default(),
-            }),
-            primitive: wgpu::PrimitiveState::default(),
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview: None,
-            cache: None,
-        });
-
         let (cells_a, cells_b) = sim.cells_buffers();
         let (bonds_a, bonds_b) = sim.bonds_buffers();
-        let (fields_a, fields_b) = sim.fields_buffers();
         let genomes = sim.genomes_buffer();
 
-        let make_bg = |fields: &wgpu::Buffer, cells: &wgpu::Buffer, bonds: &wgpu::Buffer| {
+        let make_gbuf_bg = |cells: &wgpu::Buffer, bonds: &wgpu::Buffer| {
             device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("bg_render"),
-                layout: &bgl,
+                label: Some("bg_gbuf"),
+                layout: &bgl_gbuf,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: cam_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: cells.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: genomes.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: bonds.as_entire_binding(),
+                    },
+                ],
+            })
+        };
+
+        let gbuf_bgs = [make_gbuf_bg(cells_a, bonds_a), make_gbuf_bg(cells_b, bonds_b)];
+        let targets = Self::create_targets(device, sim, &cam_buf, &bgl_comp, width.max(1), height.max(1));
+
+        Self {
+            cam_buf,
+            thick_cell_pipe,
+            thick_bond_pipe,
+            voronoi_cell_pipe,
+            comp_pipe,
+            gbuf_bgs,
+            bgl_comp,
+            targets,
+            target_format,
+        }
+    }
+
+    fn create_targets(
+        device: &wgpu::Device,
+        sim: &Simulation,
+        cam_buf: &wgpu::Buffer,
+        bgl_comp: &wgpu::BindGroupLayout,
+        width: u32,
+        height: u32,
+    ) -> OpticalTargets {
+        let size = wgpu::Extent3d {
+            width: width.max(1),
+            height: height.max(1),
+            depth_or_array_layers: 1,
+        };
+        let make_color_tex = |label: &str| {
+            device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(label),
+                size,
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba16Float,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            })
+        };
+
+        let thick_tex = make_color_tex("opt_thickness");
+        let thick_view = thick_tex.create_view(&Default::default());
+        let int_tex = make_color_tex("opt_interior");
+        let int_view = int_tex.create_view(&Default::default());
+        let depth_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("opt_voronoi_depth"),
+            size,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Depth32Float,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let depth_view = depth_tex.create_view(&Default::default());
+
+        let (fields_a, fields_b) = sim.fields_buffers();
+        let (fluid_a, fluid_b) = sim.fluid_buffers();
+
+        let make_comp_bg = |fields: &wgpu::Buffer, fluid: &wgpu::Buffer| {
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("bg_comp"),
+                layout: bgl_comp,
                 entries: &[
                     wgpu::BindGroupEntry {
                         binding: 0,
@@ -208,83 +414,135 @@ impl MicroscopeRenderer {
                     },
                     wgpu::BindGroupEntry {
                         binding: 2,
-                        resource: cells.as_entire_binding(),
+                        resource: fluid.as_entire_binding(),
                     },
                     wgpu::BindGroupEntry {
                         binding: 3,
-                        resource: genomes.as_entire_binding(),
+                        resource: wgpu::BindingResource::TextureView(&thick_view),
                     },
                     wgpu::BindGroupEntry {
                         binding: 4,
-                        resource: bonds.as_entire_binding(),
+                        resource: wgpu::BindingResource::TextureView(&int_view),
                     },
                 ],
             })
         };
 
-        let bind_groups = [
-            make_bg(fields_a, cells_a, bonds_a),
-            make_bg(fields_b, cells_b, bonds_b),
-        ];
+        let comp_bgs = [make_comp_bg(fields_a, fluid_a), make_comp_bg(fields_b, fluid_b)];
 
-        Self {
-            cam_buf,
-            bg_pipeline,
-            bond_pipeline,
-            cell_pipeline,
-            bind_groups,
-            target_format,
+        OpticalTargets {
+            width: size.width,
+            height: size.height,
+            _thick_tex: thick_tex,
+            thick_view,
+            _int_tex: int_tex,
+            int_view,
+            _depth_tex: depth_tex,
+            depth_view,
+            comp_bgs,
+        }
+    }
+
+    pub fn ensure_size(&mut self, device: &wgpu::Device, sim: &Simulation, width: u32, height: u32) {
+        let w = width.max(1);
+        let h = height.max(1);
+        if self.targets.width != w || self.targets.height != h {
+            self.targets = Self::create_targets(device, sim, &self.cam_buf, &self.bgl_comp, w, h);
         }
     }
 
     pub fn render_into(
-        &self,
+        &mut self,
+        device: &wgpu::Device,
         queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
         target: &wgpu::TextureView,
         sim: &Simulation,
         cam: &CameraUniforms,
+        width: u32,
+        height: u32,
     ) {
+        self.ensure_size(device, sim, width, height);
         queue.write_buffer(&self.cam_buf, 0, bytemuck::bytes_of(cam));
-        let bg = &self.bind_groups[sim.ping];
+        let gbg = &self.gbuf_bgs[sim.ping];
+        let cbg = &self.targets.comp_bgs[sim.ping];
 
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("microscope_render_pass"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: target,
-                resolve_target: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color {
-                        r: 0.008,
-                        g: 0.014,
-                        b: 0.024,
-                        a: 1.0,
+        // Pass 1: Additive 3D optical phase-thickness (fuses bonded organisms + translucent flagella!)
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("optical_thickness_pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &self.targets.thick_view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            pass.set_bind_group(0, gbg, &[]);
+            pass.set_pipeline(&self.thick_bond_pipe);
+            pass.draw(0..6, 0..(MAX_CELLS * MAX_BONDS));
+
+            pass.set_pipeline(&self.thick_cell_pipe);
+            pass.draw(0..6, 0..MAX_CELLS);
+        }
+
+        // Pass 2: Hardware Depth-Buffer Voronoi cell partitioning + internal organelles
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("voronoi_interior_pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &self.targets.int_view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &self.targets.depth_view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(1.0),
+                        store: wgpu::StoreOp::Store,
                     }),
-                    store: wgpu::StoreOp::Store,
-                },
-            })],
-            depth_stencil_attachment: None,
-            timestamp_writes: None,
-            occlusion_query_set: None,
-        });
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            pass.set_bind_group(0, gbg, &[]);
+            pass.set_pipeline(&self.voronoi_cell_pipe);
+            pass.draw(0..6, 0..MAX_CELLS);
+        }
 
-        pass.set_bind_group(0, bg, &[]);
-
-        // 1. Darkfield optical fluid & chemical fields
-        pass.set_pipeline(&self.bg_pipeline);
-        pass.draw(0..3, 0..1);
-
-        // 2. Procedural organic cells
-        pass.set_pipeline(&self.cell_pipeline);
-        pass.draw(0..6, 0..MAX_CELLS);
-
-        // 3. Translucent internal vascular bridges & traveling ATP pulses
-        pass.set_pipeline(&self.bond_pipeline);
-        pass.draw(0..6, 0..(MAX_CELLS * MAX_BONDS));
+        // Pass 3: Full-screen real DIC / Phase-Contrast / Darkfield / Fluid-Wake optical composite!
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("optical_composite_pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: target,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            pass.set_bind_group(0, cbg, &[]);
+            pass.set_pipeline(&self.comp_pipe);
+            pass.draw(0..3, 0..1);
+        }
     }
 
     pub fn render_to_png(
-        &self,
+        &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         sim: &Simulation,
@@ -324,7 +582,7 @@ impl MicroscopeRenderer {
         let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("png_capture_enc"),
         });
-        self.render_into(queue, &mut enc, &view, sim, cam);
+        self.render_into(device, queue, &mut enc, &view, sim, cam, width, height);
         enc.copy_texture_to_buffer(
             wgpu::TexelCopyTextureInfo {
                 texture: &tex,

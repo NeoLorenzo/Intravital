@@ -29,18 +29,17 @@ pub struct App {
     initial_cells: u32,
     seed: u64,
 
-    // Camera state
+    // Camera & optical microscope settings
     cam_center: [f32; 2],
     cam_zoom: f32,
-    lens_mode: u32,
+    lens_mode: u32, // 0=DIC, 1=Phase-Contrast, 2=Real Darkfield, 3=Fluid Wake & Chemistry
     show_fields: f32,
-    glow_intensity: f32,
-    show_bonds: f32,
+    optical_contrast: f32,
 
-    // Playback & brush
+    // Playback & pipette
     paused: bool,
     steps_per_frame: u32,
-    brush_mode: u32,
+    brush_mode: u32, // 1=Organics, 2=Minerals, 3=Stir Vortex, 4=Spotlight
     brush_radius: f32,
     hud_open: bool,
 
@@ -56,7 +55,7 @@ pub struct App {
     selected_org: Option<OrganismInfo>,
     follow_selected: bool,
     stats: SimStats,
-    pop_history: VecDeque<(u32, u32)>, // (total_live, bonded_multicellular)
+    pop_history: VecDeque<(u32, u32)>,
     last_frame: Instant,
     fps_smooth: f32,
     frame_counter: u64,
@@ -85,15 +84,14 @@ impl App {
             initial_cells,
             seed,
             cam_center: DISH_CENTER,
-            cam_zoom: 0.42,
-            lens_mode: 0,
+            cam_zoom: 0.44,
+            lens_mode: 0, // Photorealistic DIC brightfield default!
             show_fields: 1.0,
-            glow_intensity: 1.0,
-            show_bonds: 1.0,
+            optical_contrast: 1.0,
             paused: false,
             steps_per_frame: 2,
-            brush_mode: 1,
-            brush_radius: 75.0,
+            brush_mode: 3, // Stir Fluid Vortex default on right-drag!
+            brush_radius: 90.0,
             hud_open: true,
             cursor_px: [0.0, 0.0],
             left_dragging: false,
@@ -120,9 +118,7 @@ impl App {
     }
 
     fn render_frame(&mut self) {
-        let Some(gpu) = self.gpu.as_mut() else {
-            return;
-        };
+        let Some(gpu) = self.gpu.as_mut() else { return; };
 
         let now = Instant::now();
         let dt_frame = (now - self.last_frame).as_secs_f32().clamp(0.0001, 0.25);
@@ -147,8 +143,7 @@ impl App {
             .unwrap_or(INVALID_CELL);
 
         if !self.paused && self.steps_per_frame > 0 {
-            gpu.sim
-                .step_batch(&gpu.device, &gpu.queue, self.steps_per_frame);
+            gpu.sim.step_batch(&gpu.device, &gpu.queue, self.steps_per_frame);
         }
 
         if self.frame_counter == 1 || self.frame_counter % 10 == 0 {
@@ -156,8 +151,7 @@ impl App {
             if self.pop_history.len() >= 180 {
                 self.pop_history.pop_front();
             }
-            self.pop_history
-                .push_back((self.stats.live_count, self.stats.bonded_cells));
+            self.pop_history.push_back((self.stats.live_count, self.stats.bonded_cells));
         }
 
         if let Some(sel) = self.selected_cell {
@@ -185,9 +179,7 @@ impl App {
                 return;
             }
         };
-        let view = output
-            .texture
-            .create_view(&wgpu::TextureViewDescriptor::default());
+        let view = output.texture.create_view(&wgpu::TextureViewDescriptor::default());
 
         let cam_uniform = CameraUniforms {
             center: self.cam_center,
@@ -198,14 +190,14 @@ impl App {
             time: gpu.sim.params.time,
             lens_mode: self.lens_mode,
             field_res: FIELD_RES,
+            fluid_res: FLUID_RES,
             selected_cell: self.selected_cell.unwrap_or(INVALID_CELL),
             selected_organism: self
                 .selected_org
                 .map(|o| o.organism_id)
                 .unwrap_or(INVALID_CELL),
             show_fields: self.show_fields,
-            glow_intensity: self.glow_intensity,
-            show_bonds: self.show_bonds,
+            optical_contrast: self.optical_contrast,
             brush_active: if self.right_dragging { 1.0 } else { 0.0 },
             brush_pos_rad: [
                 brush_world[0],
@@ -221,8 +213,16 @@ impl App {
                 label: Some("frame_encoder"),
             });
 
-        gpu.renderer
-            .render_into(&gpu.queue, &mut encoder, &view, &gpu.sim, &cam_uniform);
+        gpu.renderer.render_into(
+            &gpu.device,
+            &gpu.queue,
+            &mut encoder,
+            &view,
+            &gpu.sim,
+            &cam_uniform,
+            gpu.config.width,
+            gpu.config.height,
+        );
 
         let raw_input = gpu.egui_state.take_egui_input(&gpu.window);
         let mut step_once = false;
@@ -233,15 +233,15 @@ impl App {
 
         let full_output = gpu.egui_ctx.run(raw_input, |ctx| {
             let panel_frame = egui::Frame::window(&ctx.style())
-                .fill(egui::Color32::from_rgba_unmultiplied(10, 16, 26, 214))
+                .fill(egui::Color32::from_rgba_unmultiplied(18, 22, 26, 224))
                 .stroke(egui::Stroke::new(
                     1.0_f32,
-                    egui::Color32::from_rgba_unmultiplied(70, 125, 155, 95),
+                    egui::Color32::from_rgba_unmultiplied(120, 140, 150, 100),
                 ));
 
-            egui::Window::new("PRIMORDIAL  •  Sealed Petri Dish")
+            egui::Window::new("PRIMORDIAL  •  Optical Microscope")
                 .default_pos([14.0, 14.0])
-                .default_width(312.0)
+                .default_width(316.0)
                 .resizable(false)
                 .collapsible(true)
                 .open(&mut self.hud_open)
@@ -249,15 +249,11 @@ impl App {
                 .show(ctx, |ui| {
                     ui.horizontal(|ui| {
                         ui.colored_label(
-                            egui::Color32::from_rgb(100, 235, 190),
+                            egui::Color32::from_rgb(125, 225, 185),
                             format!("{:.0} FPS", self.fps_smooth),
                         );
                         ui.separator();
-                        let tps = if self.paused {
-                            0.0
-                        } else {
-                            self.fps_smooth * self.steps_per_frame as f32
-                        };
+                        let tps = if self.paused { 0.0 } else { self.fps_smooth * self.steps_per_frame as f32 };
                         ui.label(format!("{:.0} ticks/s", tps));
                         ui.separator();
                         ui.label(format!("Tick {}", gpu.sim.params.tick));
@@ -266,14 +262,9 @@ impl App {
                     ui.add_space(4.0);
                     ui.horizontal(|ui| {
                         let play_lbl = if self.paused { "▶ Play" } else { "⏸ Pause" };
-                        if ui.button(play_lbl).clicked() {
-                            self.paused = !self.paused;
-                        }
-                        if ui.button("Step").clicked() {
-                            self.paused = true;
-                            step_once = true;
-                        }
-                        for &spd in &[1u32, 4, 12, 32, 60] {
+                        if ui.button(play_lbl).clicked() { self.paused = !self.paused; }
+                        if ui.button("Step").clicked() { self.paused = true; step_once = true; }
+                        for &spd in &[1u32, 3, 10, 25, 50] {
                             let sel = !self.paused && self.steps_per_frame == spd;
                             if ui.selectable_label(sel, format!("{spd}x")).clicked() {
                                 self.steps_per_frame = spd;
@@ -285,315 +276,177 @@ impl App {
                     ui.separator();
                     let multi_pct = if self.stats.live_count > 0 {
                         (self.stats.bonded_cells as f32 / self.stats.live_count as f32) * 100.0
-                    } else {
-                        0.0
-                    };
+                    } else { 0.0 };
+
                     egui::Grid::new("eco_stats")
                         .num_columns(2)
                         .spacing([12.0, 2.0])
                         .show(ui, |ui| {
                             ui.label("Live Cells");
-                            ui.strong(format!("{} / {}", self.stats.live_count, MAX_CELLS));
-                            ui.end_row();
-
-                            ui.label("Multicellular Tissue");
-                            ui.colored_label(
-                                egui::Color32::from_rgb(185, 140, 255),
-                                format!(
-                                    "{:.1}%  ({} bonds, {} core)",
-                                    multi_pct, self.stats.total_bonds, self.stats.multi_core_cells
-                                ),
-                            );
-                            ui.end_row();
-
-                            ui.label("Giant Cells / Avg R");
-                            ui.label(format!(
-                                "{}  |  r={:.2}",
-                                self.stats.giant_cells, self.stats.avg_radius
+                            ui.strong(format!(
+                                "{}  (Gen {})",
+                                self.stats.live_count, self.stats.max_generation
                             ));
                             ui.end_row();
 
-                            ui.label("Max Gen / Avg ATP");
-                            ui.label(format!(
-                                "Gen {}  |  {:.2} ATP",
-                                self.stats.max_generation, self.stats.avg_energy
+                            ui.label("Multicellular Tissue");
+                            ui.strong(format!(
+                                "{:.1}%  ({} bonds)",
+                                multi_pct, self.stats.total_bonds
                             ));
                             ui.end_row();
 
                             ui.label("Births / Deaths");
-                            ui.label(format!(
-                                "+{} / -{}",
-                                self.stats.births, self.stats.deaths
-                            ));
+                            ui.label(format!("+{} / -{}", self.stats.births, self.stats.deaths));
                             ui.end_row();
                         });
 
-                    // Closed-dish Conservation of Matter bar (Biomass + Minerals + Organics = Total)
+                    // 5 Discrete Cell Types breakdown bar
+                    ui.add_space(4.0);
+                    let n_f = self.stats.live_count.max(1) as f32;
+                    let (trect, _) = ui.allocate_exact_size(
+                        egui::vec2(ui.available_width(), 10.0),
+                        egui::Sense::hover(),
+                    );
+                    let tp = ui.painter();
+                    let tw = trect.width();
+                    let mut tx = trect.min.x;
+                    for (cnt, col) in [
+                        (self.stats.count_photo, egui::Color32::from_rgb(95, 160, 82)),
+                        (self.stats.count_flag, egui::Color32::from_rgb(120, 175, 190)),
+                        (self.stats.count_myo, egui::Color32::from_rgb(190, 118, 108)),
+                        (self.stats.count_decomp, egui::Color32::from_rgb(195, 152, 85)),
+                        (self.stats.count_stem, egui::Color32::from_rgb(198, 194, 178)),
+                    ] {
+                        let sw = (cnt as f32 / n_f) * tw;
+                        tp.rect_filled(
+                            egui::Rect::from_min_size(egui::pos2(tx, trect.min.y), egui::vec2(sw, trect.height())),
+                            0.0,
+                            col,
+                        );
+                        tx += sw;
+                    }
+                    ui.small(format!(
+                        "Photo {} • Flag {} • Myo {} • Decomp {} • Stem {}",
+                        self.stats.count_photo,
+                        self.stats.count_flag,
+                        self.stats.count_myo,
+                        self.stats.count_decomp,
+                        self.stats.count_stem
+                    ));
+
+                    // Closed-Dish Conservation of Matter bar
                     ui.add_space(4.0);
                     ui.horizontal(|ui| {
-                        ui.small("Conserved Dish Mass:");
+                        ui.small("Sealed Dish Mass:");
                         ui.strong(format!("{:.0}", self.stats.total_mass));
                     });
                     let tot_m = self.stats.total_mass.max(1.0);
                     let (mrect, _) = ui.allocate_exact_size(
-                        egui::vec2(ui.available_width(), 9.0),
+                        egui::vec2(ui.available_width(), 8.0),
                         egui::Sense::hover(),
                     );
                     let mp = ui.painter();
                     let mw = mrect.width();
                     let mut mx = mrect.min.x;
                     for (frac, col) in [
-                        (
-                            self.stats.total_biomass / tot_m,
-                            egui::Color32::from_rgb(55, 230, 155),
-                        ),
-                        (
-                            self.stats.total_organics / tot_m,
-                            egui::Color32::from_rgb(245, 175, 50),
-                        ),
-                        (
-                            self.stats.total_minerals / tot_m,
-                            egui::Color32::from_rgb(55, 165, 205),
-                        ),
+                        (self.stats.total_biomass / tot_m, egui::Color32::from_rgb(100, 175, 105)),
+                        (self.stats.total_organics / tot_m, egui::Color32::from_rgb(205, 155, 72)),
+                        (self.stats.total_minerals / tot_m, egui::Color32::from_rgb(82, 158, 185)),
                     ] {
                         let sw = (frac * mw).max(0.0);
                         mp.rect_filled(
-                            egui::Rect::from_min_size(
-                                egui::pos2(mx, mrect.min.y),
-                                egui::vec2(sw, mrect.height()),
-                            ),
+                            egui::Rect::from_min_size(egui::pos2(mx, mrect.min.y), egui::vec2(sw, mrect.height())),
                             0.0,
                             col,
                         );
                         mx += sw;
                     }
                     ui.small(format!(
-                        "Bio {:.0} ({:.0}%) • Org {:.0} ({:.0}%) • Min {:.0} ({:.0}%)",
-                        self.stats.total_biomass,
+                        "Bio {:.0}% • Org {:.0}% • Min {:.0}%",
                         (self.stats.total_biomass / tot_m) * 100.0,
-                        self.stats.total_organics,
                         (self.stats.total_organics / tot_m) * 100.0,
-                        self.stats.total_minerals,
                         (self.stats.total_minerals / tot_m) * 100.0,
                     ));
 
-                    // Live expressed cellular role breakdown bar
-                    ui.add_space(4.0);
-                    let (rect, _) = ui.allocate_exact_size(
-                        egui::vec2(ui.available_width(), 12.0),
-                        egui::Sense::hover(),
-                    );
-                    let p = ui.painter();
-                    let w = rect.width();
-                    let mut x = rect.min.x;
-                    let segs = [
-                        (self.stats.avg_photo, egui::Color32::from_rgb(30, 235, 135)),
-                        (self.stats.avg_chemo, egui::Color32::from_rgb(248, 175, 42)),
-                        (self.stats.avg_motil, egui::Color32::from_rgb(60, 222, 252)),
-                        (self.stats.avg_store, egui::Color32::from_rgb(182, 120, 250)),
-                    ];
-                    for (frac, color) in segs {
-                        let sw = (frac * w).max(0.0);
-                        p.rect_filled(
-                            egui::Rect::from_min_size(
-                                egui::pos2(x, rect.min.y),
-                                egui::vec2(sw, rect.height()),
-                            ),
-                            0.0,
-                            color,
-                        );
-                        x += sw;
-                    }
-                    ui.horizontal(|ui| {
-                        ui.colored_label(
-                            egui::Color32::from_rgb(30, 235, 135),
-                            format!("Photo {:.0}%", self.stats.avg_photo * 100.0),
-                        );
-                        ui.colored_label(
-                            egui::Color32::from_rgb(248, 175, 42),
-                            format!("Chemo {:.0}%", self.stats.avg_chemo * 100.0),
-                        );
-                        ui.colored_label(
-                            egui::Color32::from_rgb(60, 222, 252),
-                            format!("Cilia {:.0}%", self.stats.avg_motil * 100.0),
-                        );
-                        ui.colored_label(
-                            egui::Color32::from_rgb(182, 120, 250),
-                            format!("Core {:.0}%", self.stats.avg_store * 100.0),
-                        );
-                    });
-
-                    // Dual rolling sparkline: total population (cyan) + multicellular tissue (violet)
-                    if self.pop_history.len() > 2 {
-                        let (srect, _) = ui.allocate_exact_size(
-                            egui::vec2(ui.available_width(), 38.0),
-                            egui::Sense::hover(),
-                        );
-                        let sp = ui.painter();
-                        sp.rect_filled(
-                            srect,
-                            3.0,
-                            egui::Color32::from_rgba_unmultiplied(6, 12, 20, 185),
-                        );
-                        let max_p = self
-                            .pop_history
-                            .iter()
-                            .map(|(tot, _)| *tot)
-                            .max()
-                            .unwrap_or(1000)
-                            .max(1000) as f32;
-                        let n = self.pop_history.len() as f32;
-                        let tot_pts: Vec<egui::Pos2> = self
-                            .pop_history
-                            .iter()
-                            .enumerate()
-                            .map(|(i, &(val, _))| {
-                                let px = srect.min.x + (i as f32 / (n - 1.0)) * srect.width();
-                                let py = srect.max.y
-                                    - (val as f32 / max_p) * (srect.height() - 4.0)
-                                    - 2.0;
-                                egui::pos2(px, py)
-                            })
-                            .collect();
-                        let multi_pts: Vec<egui::Pos2> = self
-                            .pop_history
-                            .iter()
-                            .enumerate()
-                            .map(|(i, &(_, bval))| {
-                                let px = srect.min.x + (i as f32 / (n - 1.0)) * srect.width();
-                                let py = srect.max.y
-                                    - (bval as f32 / max_p) * (srect.height() - 4.0)
-                                    - 2.0;
-                                egui::pos2(px, py)
-                            })
-                            .collect();
-                        sp.add(egui::Shape::line(
-                            tot_pts,
-                            egui::Stroke::new(1.4_f32, egui::Color32::from_rgb(95, 225, 205)),
-                        ));
-                        sp.add(egui::Shape::line(
-                            multi_pts,
-                            egui::Stroke::new(1.6_f32, egui::Color32::from_rgb(185, 130, 255)),
-                        ));
-                    }
-
                     ui.separator();
                     ui.horizontal(|ui| {
-                        if ui.button("🔬 Find Biggest Organism").clicked() {
-                            locate_biggest = true;
-                        }
-                        if ui.button("Fit Dish").clicked() {
-                            center_reset = true;
-                        }
+                        if ui.button("🔬 Find Organism").clicked() { locate_biggest = true; }
+                        if ui.button("Fit Dish").clicked() { center_reset = true; }
                     });
 
                     ui.separator();
-                    ui.label("Microscope Lens (keys 1–4)");
+                    ui.label("Optical Microscope Lens (keys 1–4)");
                     ui.horizontal(|ui| {
                         for (id, name) in [
-                            (0u32, "Microscope"),
-                            (1, "Chemistry"),
-                            (2, "Roles"),
-                            (3, "ATP Flow"),
+                            (0u32, "DIC"),
+                            (1, "Phase"),
+                            (2, "Darkfield"),
+                            (3, "Fluid/Chem"),
                         ] {
                             if ui.selectable_label(self.lens_mode == id, name).clicked() {
                                 self.lens_mode = id;
                             }
                         }
                     });
-                    ui.add(
-                        egui::Slider::new(&mut self.show_bonds, 0.0..=1.5)
-                            .text("Tissue Bridges"),
-                    );
-                    ui.add(
-                        egui::Slider::new(&mut self.show_fields, 0.0..=1.5).text("Fluid Fields"),
-                    );
-                    ui.add(
-                        egui::Slider::new(&mut self.glow_intensity, 0.2..=2.0)
-                            .text("Biolum Glow"),
-                    );
+                    ui.add(egui::Slider::new(&mut self.optical_contrast, 0.4..=1.8).text("Optical Relief"));
+                    ui.add(egui::Slider::new(&mut self.show_fields, 0.0..=1.5).text("Dissolved Soup"));
 
                     ui.separator();
-                    ui.collapsing("Lamp & Physics (Closed Dish)", |ui| {
-                        ui.add(
-                            egui::Slider::new(&mut gpu.sim.params.light_intensity, 0.0..=2.2)
-                                .text("Lamp Brightness"),
-                        );
-                        ui.add(
-                            egui::Slider::new(
-                                &mut gpu.sim.params.lamp_angle,
-                                -std::f32::consts::PI..=std::f32::consts::PI,
-                            )
-                            .text("Lamp Angle"),
-                        );
+                    ui.collapsing("Lamp & Physics (Sealed Dish)", |ui| {
+                        ui.add(egui::Slider::new(&mut gpu.sim.params.light_intensity, 0.0..=2.2).text("Lamp Brightness"));
+                        ui.add(egui::Slider::new(&mut gpu.sim.params.lamp_angle, -std::f32::consts::PI..=std::f32::consts::PI).text("Lamp Angle"));
                         let mut dn = gpu.sim.params.day_night_cycle != 0;
                         if ui.checkbox(&mut dn, "Day / Night Cycle").changed() {
                             gpu.sim.params.day_night_cycle = u32::from(dn);
                         }
-                        ui.add(
-                            egui::Slider::new(&mut gpu.sim.params.mutation_scale, 0.0..=3.0)
-                                .text("Mutation Rate"),
-                        );
-                        ui.add(
-                            egui::Slider::new(
-                                &mut gpu.sim.params.bond_stiffness_scale,
-                                0.3..=2.2,
-                            )
-                            .text("Tissue Stiffness"),
-                        );
-                        ui.add(
-                            egui::Slider::new(&mut gpu.sim.params.fluid_drag, 0.8..=6.0)
-                                .text("Fluid Viscosity"),
-                        );
+                        ui.add(egui::Slider::new(&mut gpu.sim.params.mutation_scale, 0.0..=3.0).text("Mutation Rate"));
+                        ui.add(egui::Slider::new(&mut gpu.sim.params.bond_stiffness_scale, 0.3..=2.2).text("Tissue Stiffness"));
+                        ui.add(egui::Slider::new(&mut gpu.sim.params.fluid_drag, 1.0..=6.0).text("Water Viscosity"));
                     });
 
-                    ui.collapsing("Pipette (Right-Drag)", |ui| {
+                    ui.collapsing("Micro-Tool (Right-Drag)", |ui| {
                         ui.horizontal(|ui| {
                             for (id, name) in [
-                                (1u32, "Drop Organics"),
-                                (2, "Drop Minerals"),
-                                (3, "Spotlight"),
+                                (3u32, "Stir Water"),
+                                (1, "Drop Org"),
+                                (2, "Drop Min"),
+                                (4, "Lamp"),
                             ] {
                                 if ui.selectable_label(self.brush_mode == id, name).clicked() {
                                     self.brush_mode = id;
                                 }
                             }
                         });
-                        ui.add(
-                            egui::Slider::new(&mut self.brush_radius, 20.0..=220.0)
-                                .text("Pipette Radius"),
-                        );
+                        ui.add(egui::Slider::new(&mut self.brush_radius, 25.0..=240.0).text("Tool Radius"));
                     });
 
                     ui.separator();
                     ui.horizontal(|ui| {
-                        if ui.button("Re-seed 16k").clicked() {
-                            reset_request = Some(16_000);
-                        }
-                        if ui.button("Re-seed 32k").clicked() {
-                            reset_request = Some(32_000);
-                        }
+                        if ui.button("Re-seed 3k").clicked() { reset_request = Some(3_000); }
+                        if ui.button("Re-seed 8k").clicked() { reset_request = Some(8_000); }
                     });
-                    ui.small("Left-drag: pan • Scroll: zoom • Click cell: inspect organism");
+                    ui.small("Drag: pan • Scroll: full zoom • Click: inspect organism • Right-drag: tool");
                 });
 
-            // Live Organism + Cell Differentiation Inspector
+            // Organism & Developmental Genome Inspector
             if let (Some(sel_id), Some((cell, g))) = (self.selected_cell, self.selected_data) {
+                let ctype = (cell.state_flags >> 4) & 15;
                 let bcount = (cell.state_flags >> 8) & 15;
-                let expr = express_phenotype(&g, bcount, cell.morph[0]);
+                let dmode = (cell.state_flags >> 12) & 3;
                 let title = if let Some(org) = self.selected_org {
                     if org.cell_count > 1 {
                         format!("Organism ({} cells) • Cell #{sel_id}", org.cell_count)
                     } else {
-                        format!("Solitary Cell #{sel_id} (Gen {})", cell.generation)
+                        format!("Cell #{sel_id} (Gen {})", cell.generation)
                     }
                 } else {
-                    format!("Cell #{sel_id} (Gen {})", cell.generation)
+                    format!("Cell #{sel_id}")
                 };
 
                 egui::Window::new(title)
                     .anchor(egui::Align2::RIGHT_BOTTOM, [-14.0, -14.0])
-                    .default_width(292.0)
+                    .default_width(305.0)
                     .resizable(false)
                     .frame(panel_frame)
                     .show(ctx, |ui| {
@@ -603,92 +456,66 @@ impl App {
                                 self.cam_center = cell.pos;
                                 self.cam_zoom = self.cam_zoom.max(8.5);
                             }
-                            if ui.button("Close").clicked() {
-                                clear_selection = true;
-                            }
+                            if ui.button("Close").clicked() { clear_selection = true; }
                         });
 
                         if let Some(org) = self.selected_org {
                             if org.cell_count > 1 {
                                 ui.separator();
                                 ui.strong(format!(
-                                    "Multicellular Body: {} cells  |  {:.1} ATP  |  avg {:.1} bonds",
-                                    org.cell_count, org.total_energy, org.avg_bonds
+                                    "Body: {} cells  |  {:.1} Biomass  |  Max r={:.1}",
+                                    org.cell_count, org.total_energy, org.max_radius
                                 ));
                                 ui.small(format!(
-                                    "Max Cell r={:.1}  •  Roles: {} Photo, {} Chemo, {} Cilia, {} Core",
-                                    org.max_radius,
-                                    org.photo_cells,
-                                    org.chemo_cells,
-                                    org.motile_cells,
-                                    org.core_storage_cells
+                                    "{} Photo • {} Flag • {} Myo • {} Decomp • {} Stem",
+                                    org.photo_cells, org.flag_cells, org.myo_cells, org.decomp_cells, org.stem_cells
                                 ));
                             }
                         }
 
                         ui.separator();
-                        ui.label(format!(
-                            "Cell ATP: {:.2}  |  r={:.2}  |  Bonds: {}/{}  |  MorphA: {:.2}",
-                            cell.energy,
-                            cell.radius,
-                            bcount,
-                            (g.morpho_genes[2] * 6.0).round() as u32,
-                            cell.morph[0]
+                        ui.strong(format!("{}  (Mode {dmode})", cell_type_name(ctype)));
+                        ui.small(format!(
+                            "Biomass: {:.2}  |  r={:.2}  |  Bonds: {bcount}  |  Gen {}",
+                            cell.energy, cell.radius, cell.generation
                         ));
-                        ui.add_space(3.0);
-                        ui.strong("Live Gene-Regulated Role (This Cell)");
-                        for (lbl, val, col) in [
-                            ("Photosynthesis", expr[0], egui::Color32::from_rgb(30, 235, 135)),
-                            ("Chemotrophy", expr[1], egui::Color32::from_rgb(248, 175, 42)),
-                            ("Cilia / Motility", expr[2], egui::Color32::from_rgb(60, 222, 252)),
-                            ("Core Storage / Wall", expr[3], egui::Color32::from_rgb(182, 120, 250)),
-                        ] {
-                            ui.add(
-                                egui::ProgressBar::new(val.clamp(0.0, 1.0))
-                                    .fill(col)
-                                    .text(format!("{lbl}: {:.0}%", val * 100.0)),
-                            );
+
+                        ui.add_space(4.0);
+                        ui.strong("4-Mode Developmental DNA Program");
+                        for m_i in 0..4usize {
+                            let m = g.modes[m_i];
+                            let mt = (m.spec0[0].floor() as u32).min(4);
+                            let n_self = (m.spec0[1].floor() as u32).min(3);
+                            let n_child = (m.spec0[2].floor() as u32).min(3);
+                            let marker = if m_i as u32 == dmode { "▶" } else { " " };
+                            ui.small(format!(
+                                "{marker} M{m_i}: {} -> (self M{n_self}, child M{n_child}) bond {:.0}% r={:.1}",
+                                match mt {
+                                    TYPE_PHOTOCYTE => "Photo",
+                                    TYPE_FLAGELLOCYTE => "Flag ",
+                                    TYPE_MYOCYTE => "Myo  ",
+                                    TYPE_DECOMPOSER => "Decom",
+                                    _ => "Stem ",
+                                },
+                                m.spec0[3] * 100.0,
+                                m.spec1[1]
+                            ));
                         }
-                        ui.add_space(3.0);
-                        ui.strong("Body-Plan DNA (Shared Across Organism)");
-                        ui.small(format!(
-                            "Target Max Radius: {:.1}  |  Adhesion: {:.0}%  |  Cross-link: {:.0}%",
-                            2.5 + g.morpho_genes[0] * 5.7,
-                            g.morpho_genes[1] * 100.0,
-                            g.tissue_genes[1] * 100.0,
-                        ));
-                        ui.small(format!(
-                            "Bud Angle: {:+.2} rad  |  Vascular Flow: {:.0}%  |  Gen {}",
-                            g.morpho_genes[3] * 2.35,
-                            g.tissue_genes[2] * 100.0,
-                            cell.generation
-                        ));
                     });
             }
         });
 
-        gpu.egui_state
-            .handle_platform_output(&gpu.window, full_output.platform_output);
-
-        let paint_jobs = gpu
-            .egui_ctx
-            .tessellate(full_output.shapes, full_output.pixels_per_point);
+        gpu.egui_state.handle_platform_output(&gpu.window, full_output.platform_output);
+        let paint_jobs = gpu.egui_ctx.tessellate(full_output.shapes, full_output.pixels_per_point);
         let screen_desc = egui_wgpu::ScreenDescriptor {
             size_in_pixels: [gpu.config.width, gpu.config.height],
             pixels_per_point: full_output.pixels_per_point,
         };
 
         for (id, delta) in &full_output.textures_delta.set {
-            gpu.egui_renderer
-                .update_texture(&gpu.device, &gpu.queue, *id, delta);
+            gpu.egui_renderer.update_texture(&gpu.device, &gpu.queue, *id, delta);
         }
-        gpu.egui_renderer.update_buffers(
-            &gpu.device,
-            &gpu.queue,
-            &mut encoder,
-            &paint_jobs,
-            &screen_desc,
-        );
+        gpu.egui_renderer.update_buffers(&gpu.device, &gpu.queue, &mut encoder, &paint_jobs, &screen_desc);
 
         {
             let rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -705,11 +532,7 @@ impl App {
                 timestamp_writes: None,
                 occlusion_query_set: None,
             });
-            gpu.egui_renderer.render(
-                &mut rpass.forget_lifetime(),
-                &paint_jobs,
-                &screen_desc,
-            );
+            gpu.egui_renderer.render(&mut rpass.forget_lifetime(), &paint_jobs, &screen_desc);
         }
 
         for id in &full_output.textures_delta.free {
@@ -723,15 +546,11 @@ impl App {
             gpu.sim.step_batch(&gpu.device, &gpu.queue, 1);
         }
         if locate_biggest {
-            if let Some((pos, _, _)) = gpu
-                .sim
-                .find_largest_organism_center(&gpu.device, &gpu.queue)
-            {
+            if let Some((pos, _, _)) = gpu.sim.find_largest_organism_center(&gpu.device, &gpu.queue) {
                 self.cam_center = pos;
-                self.cam_zoom = self.cam_zoom.max(6.5);
+                self.cam_zoom = self.cam_zoom.max(7.5);
                 if let Some((idx, cell, genome, org)) =
-                    gpu.sim
-                        .pick_nearest_cell(&gpu.device, &gpu.queue, pos, 30.0)
+                    gpu.sim.pick_nearest_cell(&gpu.device, &gpu.queue, pos, 40.0)
                 {
                     self.selected_cell = Some(idx);
                     self.selected_data = Some((cell, genome));
@@ -765,12 +584,10 @@ impl App {
 
 impl ApplicationHandler for App {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
-        if self.gpu.is_some() {
-            return;
-        }
+        if self.gpu.is_some() { return; }
 
         let attrs = Window::default_attributes()
-            .with_title("Primordial — GPU Multicellular Morphogenesis Simulation")
+            .with_title("Primordial — Optical Microscopy & Cellular Morphogenesis")
             .with_inner_size(LogicalSize::new(1440.0, 900.0));
         let window = Arc::new(event_loop.create_window(attrs).expect("create window"));
 
@@ -778,22 +595,13 @@ impl ApplicationHandler for App {
             backends: wgpu::Backends::PRIMARY,
             ..Default::default()
         });
-        let surface = instance
-            .create_surface(window.clone())
-            .expect("create surface");
-
+        let surface = instance.create_surface(window.clone()).expect("create surface");
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
             power_preference: wgpu::PowerPreference::HighPerformance,
             compatible_surface: Some(&surface),
             force_fallback_adapter: false,
         }))
         .expect("No high-performance GPU adapter found");
-
-        log::info!(
-            "Using GPU: {} ({:?})",
-            adapter.get_info().name,
-            adapter.get_info().backend
-        );
 
         let mut limits = wgpu::Limits::default();
         limits.max_storage_buffers_per_shader_stage =
@@ -814,6 +622,7 @@ impl ApplicationHandler for App {
         let size = window.inner_size();
         self.cam_center = DISH_CENTER;
         self.cam_zoom = fit_dish_zoom([size.width.max(1) as f32, size.height.max(1) as f32]);
+
         let caps = surface.get_capabilities(&adapter);
         let format = caps
             .formats
@@ -835,7 +644,7 @@ impl ApplicationHandler for App {
         surface.configure(&device, &config);
 
         let sim = Simulation::new(&device, &queue, self.initial_cells, self.seed);
-        let renderer = MicroscopeRenderer::new(&device, &sim, format);
+        let renderer = MicroscopeRenderer::new(&device, &sim, format, config.width, config.height);
 
         let egui_ctx = egui::Context::default();
         let egui_state = egui_winit::State::new(
@@ -863,10 +672,7 @@ impl ApplicationHandler for App {
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
-        let Some(gpu) = self.gpu.as_mut() else {
-            return;
-        };
-
+        let Some(gpu) = self.gpu.as_mut() else { return; };
         let egui_resp = gpu.egui_state.on_window_event(&gpu.window, &event);
         let ui_wants_pointer = gpu.egui_ctx.wants_pointer_input();
         let ui_wants_keyboard = gpu.egui_ctx.wants_keyboard_input();
@@ -903,8 +709,7 @@ impl ApplicationHandler for App {
                         self.left_dragging = false;
                         if self.left_drag_dist < 5.0 {
                             let vp = [gpu.config.width as f32, gpu.config.height as f32];
-                            let wpos =
-                                screen_to_world(self.cam_center, self.cam_zoom, self.cursor_px, vp);
+                            let wpos = screen_to_world(self.cam_center, self.cam_zoom, self.cursor_px, vp);
                             let pick_rad = (20.0 / self.cam_zoom).clamp(8.0, 45.0);
                             if let Some((idx, cell, genome, org)) = gpu.sim.pick_nearest_cell(
                                 &gpu.device,
@@ -960,9 +765,7 @@ impl ApplicationHandler for App {
                     }
                 }
             }
-            WindowEvent::RedrawRequested => {
-                self.render_frame();
-            }
+            WindowEvent::RedrawRequested => self.render_frame(),
             _ => {
                 if egui_resp.repaint {
                     gpu.window.request_redraw();

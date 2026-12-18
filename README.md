@@ -1,31 +1,36 @@
 # Primordial
 
-A GPU-accelerated 2D emergent cellular life & multicellular morphogenesis simulation inside a **sealed circular glass Petri dish**, built in **Rust + `wgpu`**.
+A GPU-accelerated 2D emergent cellular life & multicellular morphogenesis simulation inside a **sealed circular borosilicate glass Petri dish**, rendered with real **DIC (Differential Interference Contrast)**, **Phase-Contrast**, and **Optical Darkfield** microscopy optics in **Rust + `wgpu`**.
 
-![Full Sealed Glass Petri Dish](docs/macro.png)
+![DIC Optical Microscopy Close-up](docs/closeup.png)
 
-![Close-up Multicellular Tissue View](docs/closeup.png)
+![Real Darkfield Microscopy Close-up](docs/darkfield.png)
 
-Every agent is a minimal living cell carrying a compact, mutable genome inside a closed physical and chemical Petri dish. **Light is the only external input** — total carbon/matter inside the glass dish is strictly conserved and cycles continuously between **Inorganic Minerals (CO₂)**, **Living Biomass**, and **Organic Detritus**. Bigger macro-cells, tissue adhesion, internal vascular ATP sharing, developmental gene differentiation, and multicellular body plans emerge directly from physics and thermodynamics running 100% on the GPU.
+![Full Sealed Glass Petri Dish (DIC Brightfield)](docs/macro.png)
+
+Every cell carries a compact **4-mode developmental DNA program** inside a closed physical and chemical Petri dish. **Light is the only external input** — total carbon/matter inside the glass dish is strictly conserved and cycles continuously between **Inorganic Minerals (CO₂)**, **Living Biomass**, and **Organic Detritus**, coupled to a live **2D GPU micro-fluid velocity field**.
 
 ## Performance (RTX 4070 Laptop GPU, Vulkan)
 
-- **Sealed Petri Dish (30k – 42k live cells + 18,000+ active tissue bonds + 512×512 closed-mass diffusion):** `2.02 ms/tick` (**495 ticks/sec**)
-- **Heavy multicellular stress test (54k – 76k cells + 27k bonds):** `3.62 ms/tick` (**276 ticks/sec**)
+- **Open-water multicellular dish (3k–6k cells + 256×256 2D micro-fluid + 512×512 closed-mass advection/diffusion):** `0.30 ms/tick` (**3,308 ticks/sec**)
+- **Dense multicellular ecosystem (19k live cells + 12,300+ tissue bonds + fluid + chemistry):** `0.55 ms/tick` (**1,826 ticks/sec**)
 
-## Architecture (Sealed Circular Petri Dish & Morphogenesis)
+## Architecture (Phase 3 — Optical Microscopy, Developmental Body Plans & Micro-Fluid)
 
-- **Closed-Dish Conservation of Matter (No Infinite Nutrient Wells):**
-  - Exact symmetric pairwise diffusion with reflective Neumann boundaries at the curved glass Petri dish rim — zero mass leaks out, zero magic evaporation, zero nutrient vents.
-  - **Autotrophs (Photosynthesis):** Light + Inorganic Minerals → Living Biomass.
-  - **Respiration & Lysis:** Cellular upkeep returns carbon to Inorganic Minerals; cell death returns 100% of remaining biomass to Organic Detritus.
-  - **Decomposers (Chemotrophy):** Organic Detritus → Living Biomass + recycled Inorganic Minerals.
-- **100% GPU-Resident Compute Pipeline (`WGSL`):**
-  - Uniform GPU spatial hash grid (`64 × 64` buckets, parallel counting sort + prefix sum) for $O(1)$ soft-body collisions inside the circular glass wall across up to **131,072 cells**.
-  - **Fixed-stride GPU Tissue Bond Graph** (up to 6 flexible spring-damper bonds per cell) with clonal parent-daughter adhesion at mitosis, race-free mutual-handshake kin cross-linking, and mutated dispersal spore budding.
-  - **Gap-Junction Vascular ATP Sharing** & **Developmental Gene Regulation** (same DNA expresses *Photosynthesis*, *Chemotrophy*, *Cilia/Motility*, or *Core Storage* from bond topology and morphogen gradients).
-- **Darkfield Glass Petri Dish Renderer:**
-  - Borosilicate glass rim with lamp-angled specular glints, inner liquid meniscus, unrestricted full zoom-out to frame the whole dish on the microscope stage, and glowing internal cytoplasmic bridges with animated ATP pulses.
+- **Photorealistic Optical Microscope Renderer (3-Pass GPU G-Buffer):**
+  - **Additive 3D Optical Phase-Thickness Splatting:** Smoothly fuses bonded multicellular tissues and translucent whipping flagella into continuous refractive liquid-glass bodies.
+  - **Hardware Depth-Buffer Voronoi Cell Partitioning:** Renders exact flat polygonal plant/epithelial cell walls where bonded cells press together — zero overlapping Venn-diagram circles.
+  - **4 Real Optical Lenses:** `1: DIC Brightfield` (Nomarski 3D relief shading in illuminated water), `2: Phase-Contrast` (authentic phase halos & dark refractive organelles), `3: Real Darkfield` (silvery translucent edge scatter, no neon), `4: 2D Fluid Wake & Chemistry` (live micro-vortices + minerals + organic floc).
+- **5 Discrete Strictly Specialized Cell Types (4-Mode Developmental State Machine in DNA):**
+  - **Photocyte:** Packed with irregular olive chloroplast granules; turns Light + Minerals into Biomass, *cannot swim*.
+  - **Flagellocyte:** Sleek teardrop swimmer with whipping rear flagellum & bacterial run-and-tumble chemotaxis; *cannot photosynthesize* (must be fed through vascular gap junctions!).
+  - **Myocyte:** Striated contractile muscle hinge that rhythmically pulses bond rest-lengths and bends chained tissue in peristaltic waves.
+  - **Decomposer:** Soft amoeboid saprotroph with pseudopods and digestive vacuoles that recycles dead Organic Detritus back into Inorganic Minerals.
+  - **Stem / Germ Cell:** Large translucent reproductive mother cell with asymmetric nucleus that builds clonal multicellular body plans and buds mutated dispersal spores.
+- **2D GPU Micro-Fluid Solver (`256 × 256`):**
+  - Swimming flagella and flexing muscles inject opposite momentum jets (Newton's 3rd law), creating swirling micro-vortices that gently pull nearby cells and advect dissolved organic plumes.
+- **Strict Sealed-Dish Conservation of Matter:**
+  - Circular reflective glass Petri dish (`R = 960`) with zero toroidal wrapping, zero infinite nutrient wells, and zero magic evaporation.
 
 ## Running
 
@@ -35,23 +40,16 @@ cargo run --release
 
 ### Controls
 - **Left-Mouse Drag:** Pan microscope slide
-- **Scroll Wheel:** Smooth zoom (macro reef down to a single nucleus & cytoplasmic bridge)
-- **Click Cell:** Inspect live gene-regulated role, body-plan DNA, and highlight the entire multicellular organism
-- **🔬 Find Biggest Organism:** Jump straight to the largest emergent multicellular structure currently alive
-- **Right-Mouse Drag:** Petri brush (*Nutrients*, *Toxin*, *Light Pulse*, *Purify*)
-- **Space:** Pause / Resume · **1–4:** Switch microscope lens (*Microscope*, *Soup*, *Roles*, *ATP Flow*) · **H:** Toggle HUD
+- **Scroll Wheel:** Full zoom (entire circular glass Petri dish down to individual chloroplasts & flagella)
+- **Click Cell:** Highlight full organism & inspect its 4-mode developmental DNA program
+- **Right-Mouse Drag:** Micro-Tool (*Stir Water Vortex*, *Drop Organics*, *Drop Minerals*, *Lamp Spotlight*)
+- **1–4:** Switch Optical Lens (*DIC*, *Phase-Contrast*, *Darkfield*, *Fluid/Chem*) · **Space:** Pause/Play · **H:** Toggle HUD
 
-### Headless GPU Benchmark & Snapshot Mode
+### Headless GPU Benchmark & Optical Capture
 
 ```bash
-cargo run --release -- --bench 3000 --initial 18000 --screenshot docs/macro.png --closeup docs/closeup.png
+cargo run --release -- --bench 6000 --initial 3200 --screenshot docs/macro.png --closeup docs/closeup.png --darkfield docs/darkfield.png
 ```
-
-## Roadmap
-
-- **Phase 1 (Done):** GPU spatial-hashed protocells, chemical fields, strict metabolism, mutable DNA, darkfield microscope renderer.
-- **Phase 2 (Current):** Tissue bonds, kin cross-linking, vascular ATP sharing, morphogen signaling, developmental gene differentiation, giant macro-cells, and spore budding.
-- **Phase 3 (Next):** Contractile muscle/wave actuation across tissue, layered chemistry ($O_2 / CO_2$, osmosis), environmental cycles, and phylogenetic lineage trees.
 
 ## License
 
