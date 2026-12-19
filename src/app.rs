@@ -21,7 +21,12 @@ pub fn build_camera_uniforms(
     params: &SimParams,
     optics_mode: u32,
 ) -> CameraUniforms {
-    let dof_strength = ((zoom_px_per_um - 3.0) / 12.0).clamp(0.0, 1.0) as f32;
+    let base_dof = ((zoom_px_per_um - 3.0) / 12.0).clamp(0.0, 1.0) as f32;
+    // In side-cut 60 um deep vessel view, keep optical DOF gentle so cells across the lumen stay crisp.
+    let dof_strength = match mode {
+        SimMode::StillSlide => base_dof,
+        SimMode::ArterioleVessel => base_dof * 0.22,
+    };
     CameraUniforms {
         cam_um: [cam_x as f32, cam_y as f32],
         viewport: [viewport_w.max(1.0), viewport_h.max(1.0)],
@@ -40,6 +45,10 @@ pub fn build_camera_uniforms(
         brush_mode: params.brush_mode,
         vessel_tone: params.vessel_tone,
         heart_phase: params.heart_phase,
+        vessel_pathology: params.vessel_pathology,
+        pad0: 0,
+        pad1: 0,
+        pad2: 0,
     }
 }
 
@@ -171,7 +180,7 @@ impl GpuState {
 
         let mode = SimMode::ArterioleVessel;
         let sim = Simulation::new(&device, &queue, 2026_1001, mode);
-        let renderer = SlideRenderer::new(&device, &sim, format, config.width, config.height);
+        let renderer = SlideRenderer::new(&device, &queue, &sim, format, config.width, config.height);
         let stats = sim.read_stats(&device, &queue);
 
         let egui_ctx = egui::Context::default();
@@ -207,8 +216,8 @@ impl GpuState {
             target_cam_y: VESSEL_CENTER_Y_UM as f64,
             target_zoom: init_zoom,
             smooth_teleport: false,
-            focus_z_um: VESSEL_BASE_R_UM * 1.2,
-            time_scale: 1.0,
+            focus_z_um: VESSEL_DEPTH_UM * 0.5,
+            time_scale: 0.08, // High-speed intravital camera slow-mo for real mm/s arteriolar flow!
             last_frame_t: now,
             optics_mode: 0,
             plaque_slider: 0.0,
@@ -255,12 +264,14 @@ impl GpuState {
                 self.cam_y = SLIDE_H_UM as f64 * 0.5;
                 self.zoom = (self.config.width as f64) / 140.0;
                 self.focus_z_um = SLIDE_DEPTH_UM * 0.5;
+                self.time_scale = 1.0;
             }
             SimMode::ArterioleVessel => {
                 self.cam_x = VESSEL_LEN_UM as f64 * 0.5;
                 self.cam_y = VESSEL_CENTER_Y_UM as f64;
                 self.zoom = self.fit_zoom();
-                self.focus_z_um = self.sim.params.world_depth * 0.5;
+                self.focus_z_um = VESSEL_DEPTH_UM * 0.5;
+                self.time_scale = 0.08;
             }
         }
     }
@@ -485,15 +496,15 @@ impl GpuState {
                     });
 
                     ui.separator();
-                    ui.label(egui::RichText::new("Speed (Real-Time Clock):").strong().size(12.0));
+                    ui.label(egui::RichText::new("Speed (High-Speed Cam ↔ Real-Time):").strong().size(12.0));
                     ui.horizontal_wrapped(|ui| {
                         for &(spd, lbl) in &[
-                            (0.1, "0.1×"),
+                            (0.04, "0.04×"),
+                            (0.08, "0.08× Cam"),
                             (0.25, "0.25×"),
                             (1.0, "1× Real"),
                             (2.0, "2×"),
                             (4.0, "4×"),
-                            (8.0, "8×"),
                         ] {
                             ui.selectable_value(&mut self.time_scale, spd, lbl);
                         }
@@ -539,17 +550,22 @@ impl GpuState {
                                 if ui.button("Dilate").clicked() { self.sim.params.vessel_tone = 1.42; req_recompute_hemo = true; }
                             });
 
-                            // Plaque / Stenosis
+                            // Plaque / Stenosis & Pathology
                             ui.add_space(4.0);
-                            if ui.add(egui::Slider::new(&mut self.plaque_slider, 0.0..=0.84).text("Focal Plaque Stenosis")).changed() {
+                            ui.horizontal(|ui| {
+                                ui.label(egui::RichText::new("Pathology:").strong().size(12.0));
+                                ui.selectable_value(&mut self.sim.params.vessel_pathology, 0, "Atheroma (scaled)");
+                                ui.selectable_value(&mut self.sim.params.vessel_pathology, 1, "Hyaline (36 µm)");
+                            });
+                            if ui.add(egui::Slider::new(&mut self.plaque_slider, 0.0..=0.84).text("Focal Stenosis")).changed() {
                                 req_set_plaque = Some(self.plaque_slider);
                             }
                             ui.horizontal(|ui| {
-                                if ui.button("Clear Plaques").clicked() { self.plaque_slider = 0.0; req_clear_plaque = true; }
-                                if ui.button("60% Plaque").clicked() { self.plaque_slider = 0.60; req_set_plaque = Some(0.60); }
+                                if ui.button("Clear").clicked() { self.plaque_slider = 0.0; req_clear_plaque = true; }
+                                if ui.button("60% Stenosis").clicked() { self.plaque_slider = 0.60; req_set_plaque = Some(0.60); }
                                 if ui.button("80% Blockage").clicked() { self.plaque_slider = 0.80; req_set_plaque = Some(0.80); }
                             });
-                            ui.label(egui::RichText::new("Right-drag wall to paint plaque · Shift+Right-drag to clear").weak().size(11.0));
+                            ui.label(egui::RichText::new("Right-drag wall to paint lesion · Shift+Right-drag to clear").weak().size(11.0));
 
                             ui.add_space(4.0);
                             ui.add(egui::Slider::new(&mut self.sim.params.heart_bpm, 40.0..=150.0).text("Pulse Rate (BPM)"));
@@ -558,13 +574,16 @@ impl GpuState {
 
                             ui.separator();
                             ui.label(format!(
-                                "RBCs: {} | Parachutes: {} | Min Lumen: {:.1} µm\nRel Flow Q: {:.0}% | Peak: {:.0} µm/s | Avg: {:.0} µm/s",
+                                "RBCs: {} (H_T {:.1}%) | Parachutes: {} | Min Lumen: {:.1} µm\nRel Flow Q: {:.0}% | Peak: {:.2} mm/s | Avg: {:.2} mm/s\nWall Shear γ̇: {:.0} s⁻¹ | Re: {:.3} (Stokes regime)",
                                 self.stats.intact_rbcs,
+                                self.sim.params.tube_hct * 100.0,
                                 self.stats.parachutes,
                                 self.sim.params.min_lumen_um,
                                 self.sim.params.flow_q_scale * 100.0,
-                                self.stats.max_speed_um_s,
-                                self.stats.mean_speed_um_s,
+                                self.stats.max_speed_um_s * 0.001,
+                                self.stats.mean_speed_um_s * 0.001,
+                                self.sim.params.wall_shear_rate,
+                                self.sim.params.reynolds_num,
                             ));
                         }
                     }
@@ -692,13 +711,13 @@ impl ApplicationHandler for AppHandler {
                         KeyCode::KeyH => st.hud_visible = !st.hud_visible,
                         KeyCode::KeyO => st.optics_mode = (st.optics_mode + 1) % 4,
                         KeyCode::BracketLeft => {
-                            const SPEEDS: &[f64] = &[0.1, 0.25, 1.0, 2.0, 4.0, 8.0];
+                            const SPEEDS: &[f64] = &[0.04, 0.08, 0.25, 1.0, 2.0, 4.0];
                             if let Some(i) = SPEEDS.iter().position(|&s| (s - st.time_scale).abs() < 0.01) {
                                 st.time_scale = SPEEDS[i.saturating_sub(1)];
                             }
                         }
                         KeyCode::BracketRight => {
-                            const SPEEDS: &[f64] = &[0.1, 0.25, 1.0, 2.0, 4.0, 8.0];
+                            const SPEEDS: &[f64] = &[0.04, 0.08, 0.25, 1.0, 2.0, 4.0];
                             if let Some(i) = SPEEDS.iter().position(|&s| (s - st.time_scale).abs() < 0.01) {
                                 st.time_scale = SPEEDS[(i + 1).min(SPEEDS.len() - 1)];
                             }

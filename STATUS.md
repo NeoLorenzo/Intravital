@@ -6,33 +6,41 @@
 
 ## Current Scope (Strictly Locked by User)
 Two focused cell-scale views only (NO heart model, NO white blood cells yet):
-1. **Straight `21:1` Side-Cut Vessel / Arteriole (`760 × 36 µm`):** `3,200` real `7.82 µm` 3D RBCs (`~37%` microvascular hematocrit), pulsatile `72 BPM` Windkessel flow (`0.1×`–`8×` real-time speed), Hagen–Poiseuille $Q \propto R^4$ resistance, Venturi acceleration $(R_0/R)^2$ & streamline funneling around plaques, Fåhræus–Lindqvist axial lift, Jeffery tumbling, parachute cupping, interactive vasodilation/vasoconstriction (`16–54 µm`), and right-drag interactive plaque sculpting.
-2. **Still Microscope Slide (`800 × 500 × 16 µm`):** `10,000` 3D biconcave RBCs, world-space singularity-free 18-step oblate-ellipsoid ray-marcher + 4-step bisection + 6-tap central-difference normals, continuous `FilterMode::Linear` sub-pixel `Focus Z` bokeh, 4 microscopy optics modes (`Unstained Brightfield`, `Nomarski DIC`, `Phase Contrast`, `Darkfield`), reversible Rouleaux stacking, soft-body contact indentation, and `Dissolved O₂` control.
+1. **Straight `21:1` Side-Cut Arteriole (`760 × 36 µm`):** Pries–Secomb `H_T = 33.5%` dynamic pool scaling (`864` constricted / `2,755` healthy / up to `6,400` dilated), `3.9 mm/s` mean physiological flow (`~970 s⁻¹` wall shear, `Re ≈ 0.057` Stokes regime, default `0.08×` high-speed cam), damped arteriolar Windkessel pulse (`72 BPM`, `PI ≈ 0.26`), exact elliptical Boussinesq/Poiseuille resistance, non-Newtonian blunted plug profile (`k = 2.85`, true no-slip), continuity acceleration (`8.25 mm/s` throat peak at `68%` focal stenosis) + smooth post-stenotic shear-induced dispersion, dynamic Fåhræus–Lindqvist CFL (`~2–3 µm`) + shear-compressed glycocalyx, exact 3D Jeffery tumbling (`B = -0.805`) + `Ca` tank-treading/swinging + downstream-signed parachutes, area-conserving Tunica Media (`16–54 µm` lumen inside `60 µm` `world_depth`), organic buckled fenestrated IEL, soft ovoid cross-sectioned SMCs, endothelial nuclear bumps, wavy adventitial collagen, and two pathologies (`Atheroma` scaled illustrative demo vs `Hyaline Arteriolosclerosis` authentic `36 µm` pathology).
+2. **Still Microscope Slide (`800 × 500 × 16 µm`):** `10,000` 3D Evans–Fung RBCs (`V = 94.08 µm³`, Gaussian `RDW-CV ≈ 12.9%`), singularity-free world-space 26-step ray-marcher (exact `f_out` exit remainder, generous `H_b`), volume-conserving elongation/squash, dual-face axial flattening (`deform.y`), smooth lateral indentation, foreground-masked 16-tap Vogel disk bokeh (`Focus Z`), CPU-precomputed `128×128` **Prahl OMLC spectral Beer–Lambert LUT** (`400–700 nm` incl. `414`/`430 nm` Soret peaks, `3200 K` halogen → linear sRGB → exact sRGB gamma), corrected Becke line & diverging-lens inversion, reversible curved Rouleaux (`40 nm` depletion gap, shear-rate breakup, Y-branching, physiological settling), and 4 optically coherent microscopy modes (`Unstained Brightfield`, optical-sectioned `Nomarski DIC`, Zernike positive `Phase Contrast`, hollow `Darkfield`).
 
-## Current Baseline Benchmarks & Captures (RTX 4070, commit `0d9012a`)
+## Latest Verification Benchmarks & Captures (RTX 4070 · Vulkan)
 - Build: `cargo build --release` — **0 warnings**.
+- Tests: `cargo test --release` — **1 passed, 0 failed**.
 - Headless verify & capture command:
   ```powershell
   .\target\release\primordial.exe --bench 2 --capture docs
   ```
-- Still Slide: `0.27 ms/frame` compute, `1.57 ms/frame (~637 FPS)` `1440×900` render (`docs/slide_field.png`, `docs/slide_dic.png`).
-- Straight `21:1` Vessel: `0.26 ms/frame` compute (`docs/vessel_full.png`, `docs/vessel_plaque.png` with `68%` focal plaque).
+- Still Slide (`10,000` RBCs): `0.26–0.37 ms/frame` compute (`45–64×` real-time), `2.48–3.51 ms/frame` (`~285–404 FPS`) `1440×900` render (`rouleaux=37.2%`, `indented=2499`, `O2=96.9%`).
+- Straight `21:1` Arteriole (`0.08×` high-speed cam): `0.21–0.29 ms/frame` compute, `RBCs=2755 (H_T=33.5%)`, `peak=5.42 mm/s`, `avg=3.94 mm/s`, `shear=970 s^-1`, `Re=0.057`, `Q=100%`.
+- `68%` Focal Atheroma: `min_lumen=12.2 µm`, `RBCs=2533 (H_T=33.5%)`, `Q=54.5%`, `peak_throat=8.25 mm/s`, `Re=0.010`.
+- Vasoconstricted `0.56×`: `min_lumen=20.2 µm`, `RBCs=864 (H_T=33.5%)`, `Q=9.8%` (`0.56⁴`), `shear=170 s^-1`.
+- Captures in `docs/`: `slide_field.png`, `slide_dic.png`, `slide_phase.png`, `slide_darkfield.png`, `vessel_full.png`, `vessel_dic.png`, `vessel_plaque.png`, `vessel_constrict.png`.
 
 ## Key Files
-- `src/types.rs` — All GPU structs & constants (`Rbc3D`, `Plasma3D`, `SimParams`, `CameraUniforms`, `PLAQUE_BINS = 128`).
-- `src/sim.rs` — GPU compute orchestration, exact wall-clock substepping (`<= 1/120 s`), Hagen–Poiseuille $R^4$ integration, interactive plaque painting.
-- `src/renderer.rs` — 2-pass optical renderer (`fs_absorb` Beer–Lambert + hardware `Depth32Float` `fs_front` + continuous bilinear composite).
-- `src/app.rs` & `src/main.rs` — `egui` HUD, interactive camera/plaque/focus controls, headless benchmark & PNG capture.
-- `src/shaders/common.wgsl` — Shared structs & Windkessel pulse math.
-- `src/shaders/grid.wgsl` — `128 × 80` spatial hash.
-- `src/shaders/rbc_step.wgsl` — 3D RBC mechanics for Slide + Straight `21:1` Vessel.
-- `src/shaders/plasma_step.wgsl` — Subtle plasma chylomicrons (optical depth only).
-- `src/shaders/render_rbc3d.wgsl` — World-space Evans–Fung ray-marcher & Beer–Lambert hemoglobin optics.
-- `src/shaders/render_particles.wgsl` — `fs_absorb`-only plasma specks.
-- `src/shaders/render_composite.wgsl` — Wet-mount microscopy optics (Brightfield / DIC / Phase / Darkfield) + vessel histology & plaque rendering.
-- `src/shaders/stats.wgsl` — Live GPU telemetry reduction.
+- `src/optics.rs` — Prahl OMLC spectral Beer–Lambert LUT builder (`128×128` RGBA16F, `400–700 nm`, `414`/`430 nm` Soret peaks, `3200 K` halogen white balance).
+- `src/types.rs` — All GPU structs & constants (`Rbc3D`, `Plasma3D`, `SimParams`, `CameraUniforms`, `PLAQUE_BINS = 128`, `VESSEL_DEPTH_UM = 60.0`, `VESSEL_TARGET_HT = 0.335`).
+- `src/sim.rs` — GPU compute orchestration, exact elliptical Poiseuille conductance, dynamic `H_T` pool scaling, Gaussian RDW, curved Rouleaux seeding, tight substepping (`<= 1/600 s` vessel, `<= 1/120 s` slide).
+- `src/renderer.rs` — 2-pass optical renderer (`fs_absorb` additive oxy/deoxy paths + hardware `Depth32Float` `fs_front` + `tex_hb_lut` linear→sRGB composite).
+- `src/app.rs` & `src/main.rs` — `egui` HUD (with `Atheroma (scaled)` vs `Hyaline (36 µm)` pathology toggle, `0.08×` cam default, shear/`Re`/`H_T` telemetry), headless tests & 8-shot PNG capture.
+- `src/shaders/common.wgsl` — Shared structs & damped arteriolar Windkessel pulse (`PI ≈ 0.26`).
+- `src/shaders/grid.wgsl` — `128×80` slide hash / `128×16` active-band vessel hash.
+- `src/shaders/rbc_step.wgsl` — 3D RBC mechanics (`k_drag = 220`, blunted plug `k = 2.85`, CFL lift, Jeffery + `Ca` TT/swinging, downstream parachutes, shear-rate Rouleaux, post-stenotic dispersion).
+- `src/shaders/plasma_step.wgsl` — Divergence-free plasma chylomicron streamlines (optical `.b` channel only).
+- `src/shaders/render_rbc3d.wgsl` — World-space Evans–Fung 26-step ray-marcher, volume-conserving deform, dual-face flattening, `(L_oxy, L_deoxy, ret_w, L_total)`.
+- `src/shaders/render_particles.wgsl` — `fs_absorb`-only `.b` plasma specks.
+- `src/shaders/render_composite.wgsl` — Linear→sRGB compositor, 16-tap Vogel bokeh, coherent Brightfield/DIC/Phase/Darkfield optics, unified arteriolar wall & plaque histology.
+- `src/shaders/stats.wgsl` — Live GPU telemetry reduction (`50,000 µm/s` ceiling).
+
+## Realism Audit Summary (Fixed in This Upgrade)
+- Fixed all 16 original mathematical/rendering bugs (ray-marcher `f_out - 0.5` bias, missing linear→sRGB gamma, vessel `dy` grid misses, `43.2 µm` dilation depth clip, `124–195%` constricted `H_T`, elliptical Poiseuille conductance formula, unmasked `lens_sign` halo, Rouleaux `target_sp < eq_dist` fighting, 50% backward parachutes, speed-based Rouleaux breakup, middle-rouleau indentation cancellation, `H_b` rim clipping, substep/Euler clamping, missing `plasma_step` `u_y`, wall-poking RBCs, `2400 µm/s` speed ceiling) plus `k_drag = 220` Stokes tracking and unsharp-mask throat speckling.
 
 ## Important Constraints
 - Never add AI attribution in git commits, PRs, or docs.
 - NVIDIA Vulkan safety: never return a WGSL struct containing `bool`, and never dynamically index a WGSL `let` array.
-- Done means checked: `0` warnings, GPU verification run, and visually inspect every captured PNG via `read_file`.
+- Done means checked: `0` warnings, unit tests + GPU verification run, and visually inspect every captured PNG via `read_file`.

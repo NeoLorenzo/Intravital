@@ -244,19 +244,24 @@ impl Simulation {
             SimMode::ArterioleVessel => {
                 params.world_w = VESSEL_LEN_UM;
                 params.world_h = VESSEL_STAGE_H_UM;
-                params.world_depth = VESSEL_BASE_R_UM * 2.4;
-                params.rbc_count = VESSEL_RBCS;
+                params.world_depth = VESSEL_DEPTH_UM;
+                params.rbc_count = 2_754;
             }
         }
     }
 
-    /// Exact Hagen-Poiseuille integrated hydraulic resistance R_hyd = mean((R0^2 / (R_y(x) * R_z))^2)
-    /// Gives authentic R^4 sensitivity to vasodilation, vasoconstriction, and focal atherosclerotic plaques!
+    /// Exact elliptical Boussinesq/Poiseuille integrated hydraulic resistance:
+    ///   R_rel(x) = R0^4 * (r_y^2 + r_z^2) / (2 * r_y^3 * r_z^3)
+    /// Also scales active vessel RBC count to keep physiological Pries-Secomb H_T (~33.5%)
+    /// across vasodilation, vasoconstriction, and focal plaques (fixes Bugs #5 & #6!).
     pub fn recompute_hemodynamics(&mut self, queue: &wgpu::Queue) {
         let base_r = VESSEL_BASE_R_UM * self.params.vessel_tone;
-        let r0_sq = VESSEL_BASE_R_UM * VESSEL_BASE_R_UM;
+        let r0 = VESSEL_BASE_R_UM as f64;
+        let r0_4 = r0 * r0 * r0 * r0;
         let max_pl = (base_r - 2.6).max(0.0);
+        let dx_bin = (VESSEL_LEN_UM as f64) / (PLAQUE_BINS as f64);
         let mut sum_res = 0.0f64;
+        let mut v_lumen = 0.0f64;
         let mut min_lum = f32::INFINITY;
 
         for i in 0..PLAQUE_BINS {
@@ -268,12 +273,31 @@ impl Simulation {
             if lum_d < min_lum {
                 min_lum = lum_d;
             }
-            let ratio = (r0_sq / (r_y * r_z)) as f64;
-            sum_res += ratio * ratio;
+            let ry = r_y as f64;
+            let rz = r_z as f64;
+            sum_res += r0_4 * (ry * ry + rz * rz) / (2.0 * ry * ry * ry * rz * rz * rz);
+            v_lumen += std::f64::consts::PI * ry * rz * dx_bin;
         }
         let mean_res = (sum_res / PLAQUE_BINS as f64).max(0.08);
-        self.params.flow_q_scale = (1.0 / mean_res).clamp(0.03, 5.5) as f32;
+        self.params.flow_q_scale = (1.0 / mean_res).clamp(0.02, 5.5) as f32;
         self.params.min_lumen_um = min_lum;
+
+        if self.params.sim_mode == SimMode::ArterioleVessel as u32 {
+            let target_rbcs = ((VESSEL_TARGET_HT * v_lumen) / RBC_VOL_UM3)
+                .round()
+                .clamp(320.0, VESSEL_RBCS_CAP as f64) as u32;
+            self.params.rbc_count = target_rbcs;
+            self.params.tube_hct = ((target_rbcs as f64 * RBC_VOL_UM3) / v_lumen.max(1.0)) as f32;
+            let u_mean = VESSEL_BASE_U_MEAN_UM_S * self.params.drive_pressure * self.params.flow_q_scale;
+            // Exact wall shear rate of k = 2.85 blunted plug profile: (k + 2) * u_mean / R
+            self.params.wall_shear_rate = (4.85 * u_mean) / base_r.max(2.0);
+            // Reynolds number Re = rho * v * D / mu_app (rho = 1055 kg/m^3, mu_app ~ 2.4 mPa*s at D = 36 um)
+            self.params.reynolds_num = (1055.0 * (u_mean as f64 * 1e-6) * (min_lum as f64 * 1e-6) / 0.0024) as f32;
+        } else {
+            self.params.tube_hct = 0.0;
+            self.params.wall_shear_rate = 0.0;
+            self.params.reynolds_num = 0.0;
+        }
         queue.write_buffer(&self.plaque_buf, 0, bytemuck::cast_slice(&self.plaque));
     }
 
@@ -319,16 +343,24 @@ impl Simulation {
         self.recompute_hemodynamics(queue);
     }
 
+    fn gaussian_rad_scale(rng: &mut StdRng) -> f32 {
+        // Box-Muller N(1.0, 0.043) -> diameter CV = 4.3%, volume RDW-CV ~ 12.9% (normal human 11.5-14.5%!)
+        let u1 = rng.gen::<f32>().clamp(1e-5, 1.0 - 1e-5);
+        let u2 = rng.gen::<f32>() * std::f32::consts::TAU;
+        let z = (-2.0 * u1.ln()).sqrt() * u2.cos();
+        (1.0 + z * 0.043).clamp(0.86, 1.15)
+    }
+
     fn random_morph_var(rng: &mut StdRng) -> f32 {
         let u: f32 = rng.gen();
         if u < 0.015 {
             -1.0 // polychromatic reticulocyte (~1.5%)
-        } else if u < 0.06 {
-            rng.gen_range(0.55..0.95)
-        } else if u < 0.16 {
-            rng.gen_range(0.15..0.55)
+        } else if u < 0.030 {
+            rng.gen_range(0.89..0.99) // rare subtle echinocyte (~1.5%)
+        } else if u < 0.065 {
+            rng.gen_range(0.60..0.86) // mild stomatocyte (~3.5%)
         } else {
-            rng.gen_range(-0.15..0.15)
+            rng.gen_range(-0.12..0.12)
         }
     }
 
@@ -345,32 +377,40 @@ impl Simulation {
         match mode {
             SimMode::StillSlide => {
                 let sd = SLIDE_DEPTH_UM;
-                while placed < (MAX_RBCS as usize / 6) && placed + 4 < MAX_RBCS as usize {
-                    let stack_len = rng.gen_range(2..=4);
-                    let cx = rng.gen_range(26.0..(SLIDE_W_UM - 26.0));
-                    let cy = rng.gen_range(26.0..(SLIDE_H_UM - 26.0));
-                    let cz = rng.gen_range(4.8..(sd - 4.8));
-                    let phi = rng.gen_range(0.0..std::f32::consts::TAU);
-                    let ax_x = phi.cos() * 0.94;
-                    let ax_y = phi.sin() * 0.94;
-                    let ax_z = rng.gen_range(-0.28..0.28);
-                    let inv = (ax_x * ax_x + ax_y * ax_y + ax_z * ax_z).sqrt().max(1e-4);
-                    let (nx, ny, nz) = (ax_x / inv, ax_y / inv, ax_z / inv);
+                // Seed organic curved 3-7 cell Rouleaux chains (~28% of slide population)
+                while placed < (MAX_RBCS as usize * 28 / 100) && placed + 8 < MAX_RBCS as usize {
+                    let stack_len = rng.gen_range(3..=7);
+                    let mut px = rng.gen_range(32.0..(SLIDE_W_UM - 32.0));
+                    let mut py = rng.gen_range(32.0..(SLIDE_H_UM - 32.0));
+                    let mut pz = rng.gen_range(4.2..(sd - 5.2));
+                    let mut phi: f32 = rng.gen_range(0.0..std::f32::consts::TAU);
+                    let mut az: f32 = rng.gen_range(-0.22..0.22);
 
-                    for k in 0..stack_len {
-                        let off = (k as f32 - 0.5 * (stack_len as f32 - 1.0)) * 2.42;
+                    for _k in 0..stack_len {
+                        let ax_x = phi.cos() * (1.0 - az * az).max(0.0).sqrt();
+                        let ax_y = phi.sin() * (1.0 - az * az).max(0.0).sqrt();
+                        let ax_z = az;
+                        let inv = (ax_x * ax_x + ax_y * ax_y + ax_z * ax_z).sqrt().max(1e-4);
+                        let (nx, ny, nz) = (ax_x / inv, ax_y / inv, ax_z / inv);
                         let morph = Self::random_morph_var(&mut rng);
-                        let rad = RBC_RADIUS_UM * rng.gen_range(0.91..1.09) * if morph < -0.5 { 1.12 } else { 1.0 };
+                        let rad = RBC_RADIUS_UM * Self::gaussian_rad_scale(&mut rng) * if morph < -0.5 { 1.10 } else { 1.0 };
+                        let pitch = rad * 0.658 + 0.03; // Matches actual nested rim height + 30 nm gap!
                         rbcs[placed] = Rbc3D {
-                            pos_r: [(cx + nx * off).clamp(6.0, SLIDE_W_UM - 6.0), (cy + ny * off).clamp(6.0, SLIDE_H_UM - 6.0), (cz + nz * off).clamp(2.2, sd - 2.2), rad],
+                            pos_r: [px.clamp(6.0, SLIDE_W_UM - 6.0), py.clamp(6.0, SLIDE_H_UM - 6.0), pz.clamp(2.2, sd - 2.2), rad],
                             vel_o2: [0.0, 0.0, 0.0, 0.96],
                             axis_atp: [nx, ny, nz, 1.0],
                             omega_ph: [0.0, 0.0, 0.0, rng.gen_range(0.0..std::f32::consts::TAU)],
                             deform: [0.0; 4],
                             indent: [0.0; 4],
-                            traits: [rng.gen_range(0.84..1.16), morph, rng.gen_range(0.85..1.15), rng.gen_range(0.90..1.12)],
+                            traits: [rng.gen_range(0.84..1.16), morph, rng.gen_range(0.85..1.15), rng.gen_range(0.92..1.08)],
                             state: [1, 1, 0, placed as u32],
                         };
+                        px += nx * pitch;
+                        py += ny * pitch;
+                        pz += nz * pitch;
+                        // Gentle curvature per disc produces lifelike sinuous chains instead of rigid rods
+                        phi += rng.gen_range(-0.14..0.14);
+                        az = (az + rng.gen_range(-0.07..0.07)).clamp(-0.34, 0.34);
                         placed += 1;
                     }
                 }
@@ -380,9 +420,9 @@ impl Simulation {
                     let y = rng.gen_range(6.0..(SLIDE_H_UM - 6.0));
                     let z = rng.gen_range(2.2..(sd - 2.2));
                     let u: f32 = rng.gen();
-                    let nz: f32 = if u < 0.70 {
+                    let nz: f32 = if u < 0.72 {
                         rng.gen_range(0.86..1.0) * if rng.gen_bool(0.5) { 1.0 } else { -1.0 }
-                    } else if u < 0.90 {
+                    } else if u < 0.91 {
                         rng.gen_range(0.38..0.86) * if rng.gen_bool(0.5) { 1.0 } else { -1.0 }
                     } else {
                         rng.gen_range(-0.38..0.38)
@@ -390,7 +430,7 @@ impl Simulation {
                     let xy_r = (1.0 - nz * nz).max(0.0).sqrt();
                     let phi = rng.gen_range(0.0..std::f32::consts::TAU);
                     let morph = Self::random_morph_var(&mut rng);
-                    let rad = RBC_RADIUS_UM * rng.gen_range(0.90..1.10) * if morph < -0.5 { 1.12 } else { 1.0 };
+                    let rad = RBC_RADIUS_UM * Self::gaussian_rad_scale(&mut rng) * if morph < -0.5 { 1.10 } else { 1.0 };
 
                     rbcs[placed] = Rbc3D {
                         pos_r: [x, y, z, rad],
@@ -399,17 +439,18 @@ impl Simulation {
                         omega_ph: [0.0, 0.0, 0.0, rng.gen_range(0.0..std::f32::consts::TAU)],
                         deform: [0.0; 4],
                         indent: [0.0; 4],
-                        traits: [rng.gen_range(0.84..1.16), morph, rng.gen_range(0.85..1.15), rng.gen_range(0.90..1.12)],
+                        traits: [rng.gen_range(0.84..1.16), morph, rng.gen_range(0.85..1.15), rng.gen_range(0.92..1.08)],
                         state: [1, 0, 0, placed as u32],
                     };
                     placed += 1;
                 }
             }
             SimMode::ArterioleVessel => {
-                // Place 3,200 real 3D RBCs inside the 760 x 36 um straight 3D cylindrical vessel (exact ~37% hematocrit!)
+                // Pre-seed full VESSEL_RBCS_CAP pool (6,400 slots) so vasodilation reveals healthy cells cleanly!
+                // Active rbc_count is dynamically tuned to Pries-Secomb H_T = 33.5% (~2,754 at 36 um).
                 let base_r = VESSEL_BASE_R_UM * params.vessel_tone;
                 let z_c = params.world_depth * 0.5;
-                while placed < VESSEL_RBCS as usize {
+                while placed < VESSEL_RBCS_CAP as usize {
                     let x = rng.gen_range(0.0..VESSEL_LEN_UM);
                     let bin = ((x / VESSEL_LEN_UM) * PLAQUE_BINS as f32).floor() as usize % PLAQUE_BINS;
                     let max_pl = (base_r - 2.8).max(0.0);
@@ -418,22 +459,24 @@ impl Simulation {
                     let y_top = (VESSEL_CENTER_Y_UM - base_r) + pt;
                     let y_bot = (VESSEL_CENTER_Y_UM + base_r) - pb;
                     let y_c = 0.5 * (y_top + y_bot);
-                    let r_y = (0.5 * (y_bot - y_top) - 2.0).max(1.8);
-                    let r_z = (base_r - 2.0).max(2.5);
+                    // Seed inside core (~0.84 R) to immediately showcase the physiological 2-3 um cell-free plasma layer!
+                    let r_y = (0.5 * (y_bot - y_top) - 2.8).max(1.8);
+                    let r_z = (base_r - 2.8).max(2.5);
 
                     let ang = rng.gen_range(0.0..std::f32::consts::TAU);
-                    let rad_f = rng.gen::<f32>().sqrt() * 0.92;
+                    let rad_f = rng.gen::<f32>().sqrt() * 0.90;
                     let y = y_c + ang.cos() * rad_f * r_y;
                     let z = z_c + ang.sin() * rad_f * r_z;
 
-                    // Natural random 3D initial orientations (shear flow immediately sets them tumbling & aligning!)
                     let nz: f32 = rng.gen_range(-1.0..1.0);
                     let xy_r = (1.0 - nz * nz).max(0.0).sqrt();
                     let phi = rng.gen_range(0.0..std::f32::consts::TAU);
                     let morph = Self::random_morph_var(&mut rng);
-                    let rad = RBC_RADIUS_UM * rng.gen_range(0.90..1.10) * if morph < -0.5 { 1.12 } else { 1.0 };
+                    let rad = RBC_RADIUS_UM * Self::gaussian_rad_scale(&mut rng) * if morph < -0.5 { 1.10 } else { 1.0 };
 
-                    let v0 = 260.0 * (1.0 - rad_f * rad_f * 0.85);
+                    let k_plug = 2.85f32;
+                    let u_max = ((k_plug + 2.0) / k_plug) * VESSEL_BASE_U_MEAN_UM_S;
+                    let v0 = u_max * (1.0 - rad_f.powf(k_plug)).max(0.0);
                     rbcs[placed] = Rbc3D {
                         pos_r: [x, y, z, rad],
                         vel_o2: [v0, 0.0, 0.0, 0.96],
@@ -441,7 +484,7 @@ impl Simulation {
                         omega_ph: [0.0, 0.0, 0.0, rng.gen_range(0.0..std::f32::consts::TAU)],
                         deform: [0.0; 4],
                         indent: [0.0; 4],
-                        traits: [rng.gen_range(0.84..1.16), morph, rng.gen_range(0.85..1.15), rng.gen_range(0.90..1.12)],
+                        traits: [rng.gen_range(0.84..1.16), morph, rng.gen_range(0.85..1.15), rng.gen_range(0.92..1.08)],
                         state: [1, 0, 0, placed as u32],
                     };
                     placed += 1;
@@ -503,8 +546,10 @@ impl Simulation {
         if sim_seconds <= 1e-6 {
             return;
         }
-        let max_sub_dt = 1.0 / 120.0;
-        let substeps = ((sim_seconds / max_sub_dt).ceil() as u32).clamp(1, 20);
+        let is_vessel = sim_seconds > 0.0 && self.params.sim_mode == SimMode::ArterioleVessel as u32;
+        let max_sub_dt = if is_vessel { 1.0 / 600.0 } else { 1.0 / 120.0 };
+        let max_steps = if is_vessel { 48 } else { 24 };
+        let substeps = ((sim_seconds / max_sub_dt).ceil() as u32).clamp(1, max_steps);
         let dt_sub = (sim_seconds / substeps as f64) as f32;
 
         let wg_grid = (GRID_CELLS + 255) / 256;

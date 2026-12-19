@@ -1,3 +1,4 @@
+use crate::optics::{build_hb_lut_rgba16f, HB_LUT_SIZE};
 use crate::sim::Simulation;
 use crate::types::*;
 use wgpu::util::DeviceExt;
@@ -17,6 +18,8 @@ struct RenderTargets {
 pub struct SlideRenderer {
     cam_buf: wgpu::Buffer,
     lin_sampler: wgpu::Sampler,
+    _hb_lut_tex: wgpu::Texture,
+    hb_lut_view: wgpu::TextureView,
     rbc_absorb_pipe: wgpu::RenderPipeline,
     rbc_front_pipe: wgpu::RenderPipeline,
     pls_absorb_pipe: wgpu::RenderPipeline,
@@ -33,6 +36,7 @@ pub struct SlideRenderer {
 impl SlideRenderer {
     pub fn new(
         device: &wgpu::Device,
+        queue: &wgpu::Queue,
         sim: &Simulation,
         target_format: wgpu::TextureFormat,
         width: u32,
@@ -43,8 +47,8 @@ impl SlideRenderer {
             viewport: [width.max(1) as f32, height.max(1) as f32],
             world_size_um: [VESSEL_LEN_UM, VESSEL_STAGE_H_UM],
             px_per_um: 2.0,
-            world_depth_um: VESSEL_BASE_R_UM * 2.4,
-            focus_z_um: VESSEL_BASE_R_UM * 1.2,
+            world_depth_um: VESSEL_DEPTH_UM,
+            focus_z_um: VESSEL_DEPTH_UM * 0.5,
             dof_strength: 0.0,
             time: 0.0,
             optics_mode: 0,
@@ -56,12 +60,38 @@ impl SlideRenderer {
             brush_mode: 0,
             vessel_tone: 1.0,
             heart_phase: 0.2,
+            vessel_pathology: 0,
+            pad0: 0,
+            pad1: 0,
+            pad2: 0,
         };
         let cam_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("camera_uniforms"),
             contents: bytemuck::bytes_of(&init_cam),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
+
+        let hb_lut_bytes = build_hb_lut_rgba16f();
+        let hb_lut_tex = device.create_texture_with_data(
+            queue,
+            &wgpu::TextureDescriptor {
+                label: Some("hb_spectral_lut"),
+                size: wgpu::Extent3d {
+                    width: HB_LUT_SIZE as u32,
+                    height: HB_LUT_SIZE as u32,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba16Float,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            },
+            wgpu::util::TextureDataOrder::LayerMajor,
+            &hb_lut_bytes,
+        );
+        let hb_lut_view = hb_lut_tex.create_view(&Default::default());
 
         let lin_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("lin_sampler"),
@@ -129,6 +159,7 @@ impl SlideRenderer {
                     count: None,
                 },
                 ro_buf(4, wgpu::ShaderStages::FRAGMENT),
+                tex_ent(5),
             ],
         });
 
@@ -190,11 +221,13 @@ impl SlideRenderer {
         ];
         let plasma_bg = mk_bg2("plasma_bg", &bgl_pls, &sim.plasma_buf);
 
-        let targets = Self::create_targets(device, &bgl_comp, &cam_buf, &lin_sampler, sim, width.max(1), height.max(1));
+        let targets = Self::create_targets(device, &bgl_comp, &cam_buf, &lin_sampler, &hb_lut_view, sim, width.max(1), height.max(1));
 
         Self {
             cam_buf,
             lin_sampler,
+            _hb_lut_tex: hb_lut_tex,
+            hb_lut_view,
             rbc_absorb_pipe,
             rbc_front_pipe,
             pls_absorb_pipe,
@@ -212,6 +245,7 @@ impl SlideRenderer {
         bgl_comp: &wgpu::BindGroupLayout,
         cam_buf: &wgpu::Buffer,
         lin_sampler: &wgpu::Sampler,
+        hb_lut_view: &wgpu::TextureView,
         sim: &Simulation,
         width: u32,
         height: u32,
@@ -243,6 +277,7 @@ impl SlideRenderer {
                 wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&front_view) },
                 wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::Sampler(lin_sampler) },
                 wgpu::BindGroupEntry { binding: 4, resource: sim.plaque_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(hb_lut_view) },
             ],
         });
 
@@ -263,7 +298,7 @@ impl SlideRenderer {
         let w = width.max(1);
         let h = height.max(1);
         if self.targets.width != w || self.targets.height != h {
-            self.targets = Self::create_targets(device, &self.bgl_comp, &self.cam_buf, &self.lin_sampler, sim, w, h);
+            self.targets = Self::create_targets(device, &self.bgl_comp, &self.cam_buf, &self.lin_sampler, &self.hb_lut_view, sim, w, h);
         }
     }
 

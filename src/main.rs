@@ -1,4 +1,5 @@
 mod app;
+mod optics;
 mod renderer;
 mod sim;
 mod types;
@@ -45,7 +46,7 @@ fn run_headless(seconds: f64, capture_dir: Option<String>) {
 
     // 1. Verify MODE 0: HYPER-REALISTIC STILL MICROSCOPE SLIDE (10,000 3D RBCs, Zero Flicker!)
     let mut sim = Simulation::new(&device, &queue, 2026_1001, SimMode::StillSlide);
-    let mut renderer = SlideRenderer::new(&device, &sim, wgpu::TextureFormat::Rgba8Unorm, w, h);
+    let mut renderer = SlideRenderer::new(&device, &queue, &sim, wgpu::TextureFormat::Rgba8Unorm, w, h);
 
     let frames = (seconds * 60.0).round().max(30.0) as u32;
     let t0 = Instant::now();
@@ -91,43 +92,89 @@ fn run_headless(seconds: f64, capture_dir: Option<String>) {
     if let Some(ref dir) = capture_dir {
         renderer.render_to_png(&device, &queue, &sim, &cam_slide, w, h, &format!("{dir}/slide_field.png")).expect("slide_field");
         println!("Saved {dir}/slide_field.png");
-        let cam_dic = build_camera_uniforms(SimMode::StillSlide, 400.0, 250.0, 20.0, 8.0, w as f32, h as f32, &sim.params, 1);
+        let cam_dic = build_camera_uniforms(SimMode::StillSlide, 400.0, 250.0, 20.0, 6.2, w as f32, h as f32, &sim.params, 1);
         renderer.render_to_png(&device, &queue, &sim, &cam_dic, w, h, &format!("{dir}/slide_dic.png")).expect("slide_dic");
         println!("Saved {dir}/slide_dic.png");
+        let cam_phase = build_camera_uniforms(SimMode::StillSlide, 400.0, 250.0, 14.0, 6.5, w as f32, h as f32, &sim.params, 2);
+        renderer.render_to_png(&device, &queue, &sim, &cam_phase, w, h, &format!("{dir}/slide_phase.png")).expect("slide_phase");
+        println!("Saved {dir}/slide_phase.png");
+        let cam_df = build_camera_uniforms(SimMode::StillSlide, 400.0, 250.0, 14.0, 6.5, w as f32, h as f32, &sim.params, 3);
+        renderer.render_to_png(&device, &queue, &sim, &cam_df, w, h, &format!("{dir}/slide_darkfield.png")).expect("slide_darkfield");
+        println!("Saved {dir}/slide_darkfield.png");
     }
 
-    // 2. Verify MODE 1: STRAIGHT 21:1 SIDE-CUT VESSEL / CAPILLARY (3,200 3D RBCs, Plaques & Flow!)
+    // 2. Verify MODE 1: STRAIGHT 21:1 SIDE-CUT ARTERIOLE (760 x 36 um, Pries-Secomb H_T, CFL, Elliptical Poiseuille!)
     sim.set_mode_and_reset(&device, &queue, SimMode::ArterioleVessel, 2026_1002);
+    // Benchmark default high-speed camera rate (0.08x) so frame compute matches interactive desktop FPS
     let t1 = Instant::now();
     for _ in 0..frames {
-        sim.step_seconds(&device, &queue, 1.0 / 60.0);
+        sim.step_seconds(&device, &queue, (1.0 / 60.0) * 0.08);
     }
     device.poll(wgpu::Maintain::Wait);
     let dt_v = t1.elapsed().as_secs_f64();
     let st_v = sim.read_stats(&device, &queue);
     println!(
-        "[21:1 Vessel Healthy Compute] {:.2}s sim in {:.3}s ({:.2} ms/frame) | RBCs={} | peak={:.0} um/s | avg={:.0} um/s | Q={:.0}%",
-        seconds, dt_v, (dt_v * 1000.0) / frames as f64, st_v.intact_rbcs, st_v.max_speed_um_s, st_v.mean_speed_um_s, sim.params.flow_q_scale * 100.0
+        "[21:1 Vessel Healthy 0.08x] {} frames in {:.3}s ({:.2} ms/frame) | RBCs={} (H_T={:.1}%) | peak={:.2} mm/s | avg={:.2} mm/s | pulse_ph={:.2} | shear={:.0} s^-1 | Re={:.3} | Q={:.0}%",
+        frames,
+        dt_v,
+        (dt_v * 1000.0) / frames as f64,
+        st_v.intact_rbcs,
+        sim.params.tube_hct * 100.0,
+        st_v.max_speed_um_s * 0.001,
+        st_v.mean_speed_um_s * 0.001,
+        sim.params.heart_phase,
+        sim.params.wall_shear_rate,
+        sim.params.reynolds_num,
+        sim.params.flow_q_scale * 100.0
     );
 
     if let Some(ref dir) = capture_dir {
-        let cam_v_full = build_camera_uniforms(SimMode::ArterioleVessel, 380.0, VESSEL_CENTER_Y_UM as f64, 1.92, sim.params.world_depth * 0.5, w as f32, h as f32, &sim.params, 0);
+        let z_mid = sim.params.world_depth * 0.5;
+        let cam_v_full = build_camera_uniforms(SimMode::ArterioleVessel, 380.0, VESSEL_CENTER_Y_UM as f64, 1.92, z_mid, w as f32, h as f32, &sim.params, 0);
         renderer.render_to_png(&device, &queue, &sim, &cam_v_full, w, h, &format!("{dir}/vessel_full.png")).expect("vessel_full");
         println!("Saved {dir}/vessel_full.png");
 
-        // Now apply a 68% Focal Atherosclerotic Plaque and run 1.0s to verify Venturi jet & Parachute squeezing!
+        // Close-up Nomarski DIC of healthy wall histology (cross-sectioned SMCs, endothelial nuclei, IEL, CFL!)
+        let cam_v_dic = build_camera_uniforms(SimMode::ArterioleVessel, 380.0, VESSEL_CENTER_Y_UM as f64, 12.0, z_mid, w as f32, h as f32, &sim.params, 1);
+        renderer.render_to_png(&device, &queue, &sim, &cam_v_dic, w, h, &format!("{dir}/vessel_dic.png")).expect("vessel_dic");
+        println!("Saved {dir}/vessel_dic.png");
+
+        // 68% Focal Atheromatous Plaque (continuity acceleration, fibrous cap, necrotic core, cholesterol clefts, downstream parachutes!)
         sim.set_focal_plaque(&queue, 0.68);
-        for _ in 0..60 {
-            sim.step_seconds(&device, &queue, 1.0 / 60.0);
+        for _ in 0..90 {
+            sim.step_seconds(&device, &queue, (1.0 / 60.0) * 0.25);
         }
         let st_pl = sim.read_stats(&device, &queue);
         println!(
-            "[21:1 Vessel 68% Plaque] min_lumen={:.1} um | Q={:.0}% | peak_throat={:.0} um/s | parachutes={}",
-            sim.params.min_lumen_um, sim.params.flow_q_scale * 100.0, st_pl.max_speed_um_s, st_pl.parachutes
+            "[21:1 Vessel 68% Atheroma] min_lumen={:.1} um | RBCs={} (H_T={:.1}%) | Q={:.1}% | peak_throat={:.2} mm/s | pulse_ph={:.2} | parachutes={} | Re={:.3}",
+            sim.params.min_lumen_um,
+            st_pl.intact_rbcs,
+            sim.params.tube_hct * 100.0,
+            sim.params.flow_q_scale * 100.0,
+            st_pl.max_speed_um_s * 0.001,
+            sim.params.heart_phase,
+            st_pl.parachutes,
+            sim.params.reynolds_num
         );
-        let cam_pl = build_camera_uniforms(SimMode::ArterioleVessel, 380.0, VESSEL_CENTER_Y_UM as f64, 8.8, sim.params.world_depth * 0.5, w as f32, h as f32, &sim.params, 0);
+        let cam_pl = build_camera_uniforms(SimMode::ArterioleVessel, 380.0, VESSEL_CENTER_Y_UM as f64, 9.2, z_mid, w as f32, h as f32, &sim.params, 0);
         renderer.render_to_png(&device, &queue, &sim, &cam_pl, w, h, &format!("{dir}/vessel_plaque.png")).expect("vessel_plaque");
         println!("Saved {dir}/vessel_plaque.png");
+
+        // Vasoconstricted healthy arteriole (tone = 0.56 -> buckled corrugated IEL, thickened area-conserved media, lower H_T count!)
+        sim.clear_plaques(&queue);
+        sim.params.vessel_tone = 0.56;
+        sim.recompute_hemodynamics(&queue);
+        for _ in 0..60 {
+            sim.step_seconds(&device, &queue, (1.0 / 60.0) * 0.20);
+        }
+        let st_con = sim.read_stats(&device, &queue);
+        println!(
+            "[21:1 Vessel Constricted 0.56x] min_lumen={:.1} um | RBCs={} (H_T={:.1}%) | Q={:.1}% | shear={:.0} s^-1",
+            sim.params.min_lumen_um, st_con.intact_rbcs, sim.params.tube_hct * 100.0, sim.params.flow_q_scale * 100.0, sim.params.wall_shear_rate
+        );
+        let cam_con = build_camera_uniforms(SimMode::ArterioleVessel, 380.0, VESSEL_CENTER_Y_UM as f64, 10.5, z_mid, w as f32, h as f32, &sim.params, 0);
+        renderer.render_to_png(&device, &queue, &sim, &cam_con, w, h, &format!("{dir}/vessel_constrict.png")).expect("vessel_constrict");
+        println!("Saved {dir}/vessel_constrict.png");
     }
 }
 

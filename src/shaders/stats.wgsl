@@ -26,9 +26,9 @@ fn stats_rbcs(@builtin(global_invocation_id) gid: vec3<u32>) {
         if (c.state.y >= 1u) { atomicAdd(&stats.rouleaux_rbcs, 1u); }
         if (abs(c.axis_atp.z) < 0.45) { atomicAdd(&stats.edge_on_rbcs, 1u); }
         if (c.indent.w > 0.08) { atomicAdd(&stats.indented_rbcs, 1u); }
-        if (c.deform.z > 0.22 || c.deform.x > 0.16) { atomicAdd(&stats.parachutes, 1u); }
+        if (abs(c.deform.z) > 0.20 || c.deform.x > 0.16) { atomicAdd(&stats.parachutes, 1u); }
         atomicAdd(&stats.sum_o2_x1000, u32(clamp(c.vel_o2.w, 0.0, 1.0) * 1000.0));
-        let spd = u32(clamp(length(c.vel_o2.xyz), 0.0, 5000.0));
+        let spd = u32(clamp(length(c.vel_o2.xyz), 0.0, 50000.0));
         atomicMax(&stats.max_speed_um_s, spd);
         atomicAdd(&stats.sum_speed_um_s, spd);
     }

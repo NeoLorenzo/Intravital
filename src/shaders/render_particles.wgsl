@@ -47,5 +47,6 @@ fn fs_absorb(in: VsOut) -> @location(0) vec4<f32> {
     let r2 = dot(in.local_uv, in.local_uv);
     if (r2 > 1.0) { discard; }
     let core = exp(-r2 * 4.2);
-    return vec4<f32>(vec3<f32>(0.018, 0.020, 0.024) * core, core * 0.03);
+    // Store chylomicron scatter in .b only (never corrupts oxy/deoxy hemoglobin path lengths in .rg!)
+    return vec4<f32>(0.0, 0.0, core * 0.045, 0.0);
 }

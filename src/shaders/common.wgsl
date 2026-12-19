@@ -11,12 +11,18 @@ const GRID_W: u32 = 128u;
 const GRID_H: u32 = 80u;
 const GRID_CELLS: u32 = 10240u;
 const BUCKET_CAP: u32 = 32u;
+const VESSEL_GRID_H: u32 = 16u;
+const VESSEL_GRID_HALF_H_UM: f32 = 32.0;
 
 const RBC_RADIUS_UM: f32 = 3.91;
-const RBC_THICK_UM: f32 = 2.50;
+const RBC_THICK_UM: f32 = 2.57; // Exact Evans & Fung (1972) peak rim thickness at rho = 0.707
 const VESSEL_LEN_UM: f32 = 760.0;
 const VESSEL_CENTER_Y_UM: f32 = 120.0;
 const VESSEL_BASE_R_UM: f32 = 18.0;
+const VESSEL_DEPTH_UM: f32 = 60.0;
+const VESSEL_BASE_U_MEAN_UM_S: f32 = 3600.0;
+const HB_LUT_SIZE: f32 = 128.0;
+const HB_LUT_MAX_UM: f32 = 64.0;
 const PI: f32 = 3.14159265;
 const TAU: f32 = 6.28318530;
 
@@ -67,6 +73,11 @@ struct SimParams {
     drive_pressure: f32,
     flow_q_scale: f32,
     min_lumen_um: f32,
+
+    vessel_pathology: u32,
+    wall_shear_rate: f32,
+    reynolds_num: f32,
+    tube_hct: f32,
 }
 
 struct CameraUniforms {
@@ -90,6 +101,11 @@ struct CameraUniforms {
     brush_mode: u32,
     vessel_tone: f32,
     heart_phase: f32,
+
+    vessel_pathology: u32,
+    pad0: u32,
+    pad1: u32,
+    pad2: u32,
 }
 
 struct StatsGpu {
@@ -120,13 +136,14 @@ fn hill_o2_sat(po2_norm: f32) -> f32 {
     return clamp(p_n / (p_n + p50_n), 0.04, 0.995);
 }
 
-// Physiological Windkessel arteriolar/capillary pulse wave (rhythmic systolic surge + continuous forward diastolic runoff!)
+// Physiological damped 36 um arteriolar Windkessel pulse wave (Womersley alpha ~ 0.03 << 1).
+// Pulsatility Index PI = (v_max - v_min) / v_mean ~ 0.30, negligible dicrotic reflection.
 fn vessel_pulse_wave(phase_in: f32) -> f32 {
     let p = fract(phase_in);
-    let sys = select(0.0, sin(pow((p - 0.10) / 0.30, 0.72) * PI), p >= 0.10 && p <= 0.40);
-    let dicrotic = exp(-pow((p - 0.46) / 0.06, 2.0)) * 0.14;
-    let diast = 0.56 + 0.18 * exp(-fract(p - 0.36) * 2.4);
-    return diast + 0.66 * sys + dicrotic;
+    let sys = select(0.0, sin(pow((p - 0.08) / 0.28, 0.78) * PI), p >= 0.08 && p <= 0.36);
+    let diast = 0.85 + 0.08 * exp(-fract(p - 0.32) * 2.6);
+    let dicrotic = exp(-pow((p - 0.42) / 0.055, 2.0)) * 0.02;
+    return diast + 0.24 * sys + dicrotic;
 }
 
 fn wrap_x_delta(dx: f32, len: f32) -> f32 {
