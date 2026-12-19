@@ -1,4 +1,4 @@
-// Rich Volumetric Crimson Blood Flow Streamline Renderer (24,000 Parcels inside the 120 mm Human Heart!)
+// 48,000 Passive Blood Flow Streamline Tracers Advected by the REAL 2D Navier-Stokes Velocity Field!
 
 @group(0) @binding(0) var<uniform> cam: CameraUniforms;
 @group(0) @binding(1) var<storage, read> parcels: array<FlowParcel>;
@@ -23,7 +23,7 @@ fn vs_main(
     out.seed_val = 0.5;
     out.is_back = 0.0;
 
-    if (cam.sim_mode != 1u || cam.cell_blend > 0.96 || inst >= MAX_FLOW_PARCELS) { return out; }
+    if (cam.sim_mode != 1u || inst >= MAX_FLOW_PARCELS) { return out; }
 
     let pr = parcels[inst];
     let rel_mm = pr.pos_mm - cam.heart_cam_mm;
@@ -35,8 +35,8 @@ fn vs_main(
     let dir = select(vec2<f32>(1.0, 0.0), vel / spd, spd > 1.0);
     let perp = vec2<f32>(-dir.y, dir.x);
 
-    let base_w_mm = max(0.32, 1.15 / max(cam.px_per_mm, 1.0));
-    let len_mm = base_w_mm * (1.35 + clamp(spd / 170.0, 0.0, 4.4));
+    let base_w_mm = max(0.26, 0.92 / max(cam.px_per_mm, 1.0));
+    let len_mm = base_w_mm * (1.25 + clamp(spd / 130.0, 0.0, 5.2));
 
     var q = vec2<f32>(-1.0, -1.0);
     if (vidx == 1u) { q = vec2<f32>(1.0, -1.0); }
@@ -49,26 +49,25 @@ fn vs_main(
 
     out.clip_pos = vec4<f32>(ndc, 0.0, 1.0);
     out.local_uv = q;
-    out.speed_norm = clamp(spd / 720.0, 0.0, 1.0);
+    out.speed_norm = clamp(spd / 620.0, 0.0, 1.0);
     out.seed_val = pr.age_seed;
-    out.is_back = select(0.0, 1.0, pr.side_flag >= 2.5);
+    out.is_back = select(0.0, 1.0, pr.layer_flag > 0.5);
     return out;
 }
 
-// r = back-layer blood streamline density, g = front-layer streamline density, b = peak systolic jet sheen
+// r = Layer 1 (Back Pulmonary Overpass) density, g = Layer 0 (Main Circuit) density, b = high-speed systolic jet highlight
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let r2 = dot(in.local_uv, in.local_uv);
     if (r2 > 1.0) { discard; }
 
     let prof = (1.0 - r2) * (1.0 - r2);
-    let fade = 1.0 - cam.cell_blend;
-    let bright = prof * (0.12 + 0.10 * in.seed_val + 0.18 * in.speed_norm) * fade;
-    let hi = prof * pow(in.speed_norm, 1.6) * 0.22 * fade;
+    let bright = prof * (0.09 + 0.07 * in.seed_val + 0.16 * in.speed_norm);
+    let hi = prof * pow(in.speed_norm, 1.45) * 0.22;
 
     if (in.is_back > 0.5) {
-        return vec4<f32>(bright, 0.0, 0.0, prof * 0.12 * fade);
+        return vec4<f32>(bright, 0.0, 0.0, prof * 0.10);
     } else {
-        return vec4<f32>(0.0, bright, hi, prof * 0.12 * fade);
+        return vec4<f32>(0.0, bright, hi, prof * 0.10);
     }
 }

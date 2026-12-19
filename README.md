@@ -1,6 +1,6 @@
 # Primordial
 
-**GPU-accelerated 3D biophysical simulation of human red blood cells (erythrocytes) and a true-scale `120 mm` anatomical 4-chamber human heart — running on exact real-time wall-clock timing (`0.1×` to `16×`) with seamless zoom from whole-organ hemodynamics straight down to individual `7.82 µm` 3D red blood cells.**
+**GPU-accelerated 2D Navier–Stokes closed-loop human circulatory system + 3D biophysical human red blood cell (erythrocyte) microscope slide — running on exact real-time wall-clock timing (`0.1×` to `16×`).**
 
 Built in **Rust + `wgpu` (Vulkan / DX12 / Metal) + `egui`**.
 
@@ -10,38 +10,40 @@ Built in **Rust + `wgpu` (Vulkan / DX12 / Metal) + `egui`**.
 
 ## Two Modes
 
-### 1. True-Scale `120 mm` Anatomical Human Heart & Great Vessels (`24,000` Hemodynamic Flow Parcels + Seamless `7.82 µm` RBC Zoom)
-A real-scale anatomical frontal cross-section of a beating human heart driven by exact wall-clock timing (`72 BPM = 0.8333 s/beat` on a real stopwatch, adjustable `35–160 BPM` and `0.1×`–`16×` speed):
-- **Anatomical Wall Asymmetry & 3D Depth Layering:** `11 mm` thick Left Ventricular free wall, solid `9.5 mm` muscular interventricular septum, thin `4.5 mm` Right Ventricular wall, `3 mm` atria, contour-following striated myocardium, trabeculae carneae, and conical papillary muscles. The **Ascending Aorta**, **Aortic Arch**, and **3 Superior Branches** (Brachiocephalic, Left Common Carotid, Left Subclavian) pass cleanly in front of the **Pulmonary Trunk & Left/Right Pulmonary Arteries**, while the **Descending Thoracic Aorta** and **Inferior Vena Cava** pass behind the chambers.
-- **Exact Wiggers Cardiac Cycle & 4 Animated Valves:** `Atrial Systole (P)` → `Isovolumetric Contraction (S1 LUB)` → `Rapid / Reduced Ejection` → `Isovolumetric Relaxation (S2 DUB)` → `Rapid Passive Filling` → `Diastasis`, with tapered curved fibrous leaflets (**Tricuspid**, **Pulmonary**, **Mitral**, **Aortic**) and delicate fan-like **chordae tendineae** that open and shut in sync with LV/Aortic pressures (`122/80 mmHg`).
-- **Seamless Multi-Scale Zoom (`mm ↔ µm`):** Scroll deep into any heart chamber, valve, or great vessel and the continuous crimson blood flow cross-fades seamlessly into true-scale `7.82 µm` 3D biconcave red blood cells advected at the local vessel velocity.
+### 1. Closed-Loop Human Circulatory System (Real GPU 2D Navier–Stokes CFD)
+A complete, visible closed double-loop circulatory system (`340 × 210 mm`) powered by an incompressible 2D Navier–Stokes solver (`512 × 320 × 2` Eulerian grid with a 3D Pulmonary Overpass layer behind the Ascending Aorta) and `48,000` passive blood flow streamlines:
+- **Real Fluid-Structure Interaction (FSI) Heart Valves:** All 4 curved biological valve leaflets (**Tricuspid**, **Pulmonary**, **Mitral**, **Aortic**) open and coapt smoothly into curved domes driven directly by the **live Navier–Stokes trans-valvular pressure difference ($\Delta P$)** — no hardcoded timer animations.
+- **Sculpted 4-Chamber Heart & Complete Closed Double Loop:** Asymmetric `10.5 mm` LV wall, solid `9 mm` curved interventricular septum, thin `4.5 mm` RV wall, bulbous Sinuses of Valsalva, and delicate chordae tendineae. Blood flows physically out of the LV through the Aortic Arch, Upper & Lower multi-branch Systemic Vascular Beds, and Vena Cava back into the RA, and out of the RV through the Pulmonary Overpass behind the Aorta, Pulmonary Vascular Bed, and Pulmonary Veins back into the LA.
+- **Real Emergent Hemodynamics & Live Scientific Views (`V`):** Genuine systolic pressure waves, diastolic filling vortices, Sinuses of Valsalva eddies, and Windkessel arterial damping. Toggle between **Natural Blood**, **Velocity PIV**, and **Live Pressure Field (`mmHg`)**.
+- **Exact Real-Time Wall-Clock Timing (`0.1×`–`16×`):** `72 BPM` beats at an exact `0.8333 s/beat` on a real stopwatch (`35–160 BPM` adjustable).
 
-### 2. High-Performance Still Microscope Slide (`10,000` 3D RBCs + `8,192` Platelets)
-A static wet-mount human blood slide (`800 × 500 × 16 µm`) tuned to modern erythrocyte biophysics, optimized to **`~1.1 ms/frame (~900 FPS)`** at `1440×900` on an RTX 4070:
-- **Analytical + Tight-Slab 3D Evans–Fung Optics:** Single-evaluation closed-form transmittance for near-flat discs paired with tight oblate-ellipsoid Z-slab ray-marching for tilted/edge-on cells, Beer–Lambert hemoglobin absorption ($I = I_0 e^{-\sum \mu_i L_i}$), hardware `Depth32Float` front-surface DIC, and adjustable optical focus plane (`Focus Z`).
-- **Soft-Body Biophysics:** Elastic contact indentation with `~150 ms` recovery, 4-mode ATP+thermal membrane flickering (`10–50 nm`), natural RDW/MCHC diversity + rare reticulocytes, low-Reynolds lubrication, reversible Rouleaux stacking, and adjustable dissolved $\text{O}_2$ saturation.
+### 2. Smooth, High-Performance Still Microscope Slide (`10,000` 3D RBCs + `6,144` Platelets)
+A jitter-free static wet-mount human blood slide (`800 × 500 × 16 µm`) with exact exponential Stokes damping and smooth physiological Brownian drift:
+- **Analytical + Tight-Slab 3D Evans–Fung Optics:** Closed-form single-evaluation transmittance for flat discs paired with tight oblate-ellipsoid Z-slab ray-marching for tilted/edge-on cells, Beer–Lambert hemoglobin absorption ($I = I_0 e^{-\sum \mu_i L_i}$), hardware `Depth32Float` front-surface DIC, and adjustable optical focus plane (`Focus Z`).
+- **Soft-Body Biophysics:** Overdamped elastic contact indentation with `~150 ms` recovery, subtle physiological ATP membrane breathing, natural RDW/MCHC diversity + rare reticulocytes, reversible Rouleaux stacking, and adjustable dissolved $\text{O}_2$ saturation.
 - **3 Microscopy Optics Modes (`O`):** `Brightfield + DIC`, `Phase Contrast`, and `Darkfield`.
 
 ### GPU Verification Captures (RTX 4070 · Vulkan)
 
-| `120 mm` Human Heart · Rapid Systolic Ejection (`0.12 ms/frame`) | `120 mm` Human Heart · Diastolic Filling & Valves Close-Up |
+| Closed-Loop Circulatory System · Systole (`2.74 ms/frame` CFD) | Live Navier–Stokes Pressure Field (`LV 122 / Ao 60 / RV 28 mmHg`) |
 |---|---|
-| ![120 mm Human Heart Systole](docs/heart_systole.png) | ![120 mm Human Heart Diastole & Valves](docs/heart_diastole.png) |
+| ![Closed-Loop Navier-Stokes Systole](docs/circ_systole.png) | ![Live Navier-Stokes Pressure Field](docs/circ_pressure.png) |
 
-| Seamless Zoom Inside Ascending Aorta (`7.82 µm` True-Scale RBCs) | Still Microscope Slide · `10,000` 3D RBCs (`1.09 ms/frame`) |
+| Heart & Pressure-Driven Valves · Diastolic Filling Vortex | Smooth Still Microscope Slide · `10,000` 3D RBCs (`2.22 ms/frame`) |
 |---|---|
-| ![Seamless Zoom Into Aortic RBCs](docs/heart_zoom_rbcs.png) | ![Still Microscope Slide 10,000 RBCs](docs/slide_field.png) |
+| ![Heart Valves & Diastolic Vortex](docs/heart_valves_diastole.png) | ![Still Microscope Slide 10,000 RBCs](docs/slide_field.png) |
 
 ---
 
 ## Controls
 
-- **`Tab` (or top HUD tabs):** Switch between **120 mm Human Heart** and **Microscope Slide**.
+- **`Tab` (or top HUD tabs):** Switch between **Closed-Loop Heart (CFD)** and **Microscope Slide**.
 - **Real-Time Speed Bar (`[` / `]` or HUD buttons):** `0.1×` · `0.25×` · `1× Real` · `2×` · `4×` · `8×` · `16×`.
-- **Scroll Wheel:** Zoom smoothly across 4 orders of magnitude (`mm ↔ µm`) · **`Shift + Scroll`:** Adjust microscope focal plane (`Focus Z` on Still Slide).
-- **Left-Drag / Click:** Pan camera · click any RBC on the Still Slide to inspect its diameter, 3D tilt, contact indentation, hemoglobin concentration, and $\text{O}_2$ saturation.
+- **`V` (Circulatory Mode):** Cycle fluid view (`Blood` / `Velocity PIV` / `Pressure Field`).
+- **Scroll Wheel:** Zoom smoothly · **`Shift + Scroll`:** Adjust microscope focal plane (`Focus Z` on Still Slide).
+- **Left-Drag / Click:** Pan camera · click any RBC on the Still Slide to inspect its biophysics.
 - **Right-Drag (Still Slide):** Gentle micro-pipette push.
-- **Keys:** `1` Full view · `2` Chambers / 40× · `3` Valves / 100× · `4` Dive straight into `7.82 µm` RBCs inside the Ascending Aorta · `O` cycle optics · `Space` pause/resume · `H` toggle HUD.
+- **Keys:** `1` Full view · `2` Heart / 40× · `3` Valves / 100× · `O` cycle slide optics · `Space` pause/resume · `H` toggle HUD.
 
 ---
 
@@ -51,7 +53,7 @@ A static wet-mount human blood slide (`800 × 500 × 16 µm`) tuned to modern er
 cargo run --release
 ```
 
-Headless GPU benchmark, exact `72 BPM` timing check, and PNG capture:
+Headless GPU benchmark, exact `72 BPM` timing & valve FSI verification, and PNG capture:
 
 ```bash
 cargo run --release -- --bench 2 --capture docs

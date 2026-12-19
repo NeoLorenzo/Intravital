@@ -1,11 +1,61 @@
-// 24,000 Hemodynamic Blood Flow Parcels across the True-Scale 120 mm Human Heart & Great Vessels:
-// - circuit = 0: Right Heart (SVC & IVC -> RA -> Tricuspid -> RV -> Pulmonary Valve)
-// - circuit = 2: Pulmonary Trunk (behind Aorta) -> Left & Right Pulmonary Arteries -> (off-screen lungs) -> Pulm Veins
-// - circuit = 1: Left Heart & Aorta (Pulm Veins -> LA -> Mitral -> LV -> Aortic Valve -> Arch + 3 Branches + Desc Aorta -> off-screen body -> SVC/IVC)
-// Includes Segre-Silberberg / Fahraeus-Lindqvist axial migration so blood stays lushly spread across EVERY lumen!
+// 48,000 Passive Blood Flow Streamline Tracers Advected by the REAL 2D Navier-Stokes Velocity Field!
+// - Exact RK2 midpoint advection inside bilinearly-interpolated Navier-Stokes velocity u(x, y, t)
+// - Seamless Layer 0 <-> Layer 1 overpass transitions through Portal A (Pulmonary Valve) & Portal B (Pulmonary Artery)
+// - Zero hardcoded flow rails: every jet, vortex, Valsalva eddy, and Poiseuille curve emerges from Navier-Stokes!
 
 @group(0) @binding(0) var<uniform> params: SimParams;
 @group(0) @binding(1) var<storage, read_write> parcels: array<FlowParcel>;
+@group(0) @binding(2) var<storage, read> fluid_vel: array<vec4<f32>>;
+@group(0) @binding(3) var<storage, read> fluid_solid: array<vec4<f32>>;
+
+fn f_idx(x: i32, y: i32, layer: u32) -> u32 {
+    let cx = u32(clamp(x, 0, i32(FLUID_W) - 1));
+    let cy = u32(clamp(y, 0, i32(FLUID_H) - 1));
+    return layer * FLUID_LAYER_STRIDE + cy * FLUID_W + cx;
+}
+
+fn mm_to_cell(p_mm: vec2<f32>) -> vec2<f32> {
+    return vec2<f32>(
+        p_mm.x * (f32(FLUID_W) / HEART_W_MM) - 0.5,
+        p_mm.y * (f32(FLUID_H) / HEART_H_MM) - 0.5
+    );
+}
+
+fn sample_vel(pos_mm: vec2<f32>, layer: u32) -> vec2<f32> {
+    let gc = mm_to_cell(pos_mm);
+    let x0 = i32(floor(gc.x));
+    let y0 = i32(floor(gc.y));
+    let fx = clamp(gc.x - f32(x0), 0.0, 1.0);
+    let fy = clamp(gc.y - f32(y0), 0.0, 1.0);
+
+    let v00 = fluid_vel[f_idx(x0, y0, layer)].xy;
+    let v10 = fluid_vel[f_idx(x0 + 1, y0, layer)].xy;
+    let v01 = fluid_vel[f_idx(x0, y0 + 1, layer)].xy;
+    let v11 = fluid_vel[f_idx(x0 + 1, y0 + 1, layer)].xy;
+    return mix(mix(v00, v10, fx), mix(v01, v11, fx), fy);
+}
+
+fn sample_sdf(pos_mm: vec2<f32>, layer: u32) -> f32 {
+    let gc = mm_to_cell(pos_mm);
+    let x0 = i32(floor(gc.x));
+    let y0 = i32(floor(gc.y));
+    let fx = clamp(gc.x - f32(x0), 0.0, 1.0);
+    let fy = clamp(gc.y - f32(y0), 0.0, 1.0);
+
+    let s00 = fluid_solid[f_idx(x0, y0, layer)].x;
+    let s10 = fluid_solid[f_idx(x0 + 1, y0, layer)].x;
+    let s01 = fluid_solid[f_idx(x0, y0 + 1, layer)].x;
+    let s11 = fluid_solid[f_idx(x0 + 1, y0 + 1, layer)].x;
+    return mix(mix(s00, s10, fx), mix(s01, s11, fx), fy);
+}
+
+fn sample_sdf_grad(pos_mm: vec2<f32>, layer: u32) -> vec2<f32> {
+    let e = 0.70;
+    let gx = sample_sdf(pos_mm + vec2<f32>(e, 0.0), layer) - sample_sdf(pos_mm - vec2<f32>(e, 0.0), layer);
+    let gy = sample_sdf(pos_mm + vec2<f32>(0.0, e), layer) - sample_sdf(pos_mm - vec2<f32>(0.0, e), layer);
+    let gl = length(vec2<f32>(gx, gy));
+    return select(vec2<f32>(1.0, 0.0), vec2<f32>(gx, gy) / gl, gl > 1e-4);
+}
 
 @compute @workgroup_size(256)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
@@ -15,100 +65,49 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     var pr = parcels[pid];
     var p = pr.pos_mm;
     let prev_p = p;
-    var circuit = u32(round(pr.side_flag)) % 3u;
+    var layer = select(0u, 1u, pr.layer_flag > 0.5);
 
-    let seed = pid * 747796405u + params.tick * 2891336453u + 13u;
-    let hf = eval_heart_anatomy(p, params.heart_phase);
+    // Seamless Layer 0 <-> Layer 1 overpass handoff at Portal A (Pulmonary Valve) & Portal B (Pulmonary Artery)!
+    if (layer == 0u && length(p - PORTAL_A) < PORTAL_RAD - 1.2 && sample_sdf(p, 1u) < -0.5) {
+        let v_check = sample_vel(p, 1u);
+        if (v_check.y < 0.0 || v_check.x > 10.0) {
+            layer = 1u;
+        }
+    } else if (layer == 1u && length(p - PORTAL_B) < PORTAL_RAD - 1.2 && sample_sdf(p, 0u) < -0.5) {
+        layer = 0u;
+    }
+
     let dt = params.dt;
+    let seed = pid * 747796405u + params.tick * 2891336453u + 17u;
 
-    // 1. Internal Anatomical Handoff: RV Outflow -> Pulmonary Valve (126, 80) -> Pulmonary Trunk Back Layer (0 -> 2)
-    if (circuit == 0u && p.x > 114.0 && p.x < 138.0 && p.y < 86.0 && p.y > 66.0 && hf.sdf_back_pulm < 2.5) {
-        circuit = 2u;
-    }
-
-    // 2. Off-Screen Pulmonary Circulation: Exiting Left/Right Pulmonary Arteries -> Entering Left Pulmonary Veins into LA! (2 -> 1)
-    if (circuit == 2u && (p.x > 200.0 || p.x < 76.0)) {
-        circuit = 1u;
-        let lane = rand_signed(seed ^ 0xA511E9B3u) * 3.0;
-        let pick_sup = rand01(seed ^ 0x63D83595u) > 0.5;
-        p = select(vec2<f32>(200.0, 93.0 + lane), vec2<f32>(202.0, 77.0 + lane), pick_sup);
-        pr.vel_mm_s = vec2<f32>(-180.0, 15.0);
-    }
-
-    // 3. Off-Screen Systemic Circulation:
-    //    - Exiting the 3 Superior Aortic Arch Branches (y < 16) -> Entering Superior Vena Cava (SVC)! (1 -> 0)
-    //    - Exiting the Descending Thoracic Aorta (y > 179) -> Entering Inferior Vena Cava (IVC)! (1 -> 0)
-    if (circuit == 1u && p.y < 16.5) {
-        circuit = 0u;
-        let lane = rand_signed(seed ^ 0x3C6EF372u) * 6.0;
-        p = vec2<f32>(93.5 + lane, 17.0);
-        pr.vel_mm_s = vec2<f32>(10.0, 190.0);
-    } else if (circuit == 1u && p.y > 179.0) {
-        circuit = 0u;
-        let lane = rand_signed(seed ^ 0xBB67AE85u) * 6.0;
-        p = vec2<f32>(95.5 + lane, 178.0);
-        pr.vel_mm_s = vec2<f32>(5.0, -190.0);
-    }
-
-    let hf_now = eval_heart_anatomy(p, params.heart_phase);
-    var target_v = hf_now.flow_right;
-    var v_block = hf_now.valve_block_r;
-    if (circuit == 1u) {
-        target_v = hf_now.flow_left;
-        v_block = hf_now.valve_block_l;
-    } else if (circuit == 2u) {
-        target_v = hf_now.flow_back;
-        v_block = hf_now.valve_block_b;
-    }
-
-    if (v_block > 0.2) {
-        target_v *= (1.0 - v_block * 0.96);
-    }
-
-    // Physiological radial shear-induced dispersion + axial migration (prevents wall-hugging ribbons!)
-    let sdf_now = circuit_sdf(hf_now, p, circuit);
-    let g_now = eval_grad_circuit(p, params.heart_phase, circuit);
-    var mig_v = vec2<f32>(0.0);
-    if (sdf_now > -4.2) {
-        let prox = smoothstep(-4.2, -0.4, sdf_now);
-        mig_v = -g_now * (prox * (48.0 + length(target_v) * 0.30));
-    }
-
-    let turb = vec2<f32>(rand_signed(seed), rand_signed(seed ^ 0x9E3779B9u)) * (32.0 + length(target_v) * 0.16);
-
-    var vel = mix(pr.vel_mm_s, target_v + mig_v + turb, clamp(dt * 22.0, 0.08, 0.85));
-    let spd = length(vel);
-    if (spd > 1350.0) { vel *= (1350.0 / spd); }
+    // Exact RK2 midpoint advection inside the REAL Navier-Stokes velocity field!
+    let v1 = sample_vel(p, layer);
+    let v2 = sample_vel(p + v1 * (0.5 * dt), layer);
+    // Tiny physical Brownian/shear dispersion so tracers stay lushly spread across the lumen
+    let disp = vec2<f32>(rand_signed(seed), rand_signed(seed ^ 0x9E3779B9u)) * 12.0;
+    let vel = v2 + disp;
 
     p += vel * dt;
 
-    // Clean confinement inside the parcel's own anatomical circuit (ZERO septum crossing!)
-    let hf2 = eval_heart_anatomy(p, params.heart_phase);
-    let sdf_cur = circuit_sdf(hf2, p, circuit);
-    if (sdf_cur > -0.8) {
-        let g = eval_grad_circuit(p, params.heart_phase, circuit);
-        p -= g * (sdf_cur + 1.4);
-        let vn = dot(vel, g);
-        if (vn > 0.0) { vel -= g * (vn * 1.15); }
+    // Gentle wall projection (keeps tracers smoothly inside lumen without clinging to walls!)
+    let sdf_now = sample_sdf(p, layer);
+    if (sdf_now > -0.65) {
+        let g = sample_sdf_grad(p, layer);
+        p -= g * (sdf_now + 1.15);
     }
 
-    p.x = clamp(p.x, 65.0, 212.0);
-    p.y = clamp(p.y, 10.0, 186.0);
+    // Safety rescue if a moving valve leaflet ever pinches a tracer strictly inside solid wall
+    if (sample_sdf(p, layer) > 0.8) {
+        let g2 = sample_sdf_grad(p, layer);
+        p -= g2 * 2.5;
+    }
 
-    // Encode rendering depth layer cleanly into side_flag:
-    //   0, 1 = front blood cavities
-    //   +3.0 offset => render in BACK layer (Pulmonary Trunk/Arteries, Descending Aorta behind LA/LV, Lower IVC behind RV!)
-    var is_back = (circuit == 2u);
-    if (circuit == 1u && p.x > 175.0 && p.y > 64.0 && hf2.sdf_left > 0.5) {
-        is_back = true;
-    }
-    if (circuit == 0u && p.x < 112.0 && p.y > 106.0 && hf2.sdf_right > 0.5) {
-        is_back = true;
-    }
+    p.x = clamp(p.x, 4.0, HEART_W_MM - 4.0);
+    p.y = clamp(p.y, 4.0, HEART_H_MM - 4.0);
 
     pr.pos_mm = p;
-    pr.prev_mm = mix(prev_p, p, 0.15);
-    pr.vel_mm_s = vel;
-    pr.side_flag = f32(circuit) + select(0.0, 3.0, is_back);
+    pr.prev_mm = mix(prev_p, p, 0.20);
+    pr.vel_mm_s = v2;
+    pr.layer_flag = f32(layer);
     parcels[pid] = pr;
 }

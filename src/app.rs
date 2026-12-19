@@ -1,5 +1,5 @@
 use crate::renderer::SlideRenderer;
-use crate::sim::{sample_heart_flow_mm_s, wiggers_hud_info, Simulation};
+use crate::sim::{cardiac_phase_label, Simulation};
 use crate::types::*;
 use std::sync::Arc;
 use std::time::Instant;
@@ -10,22 +10,17 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Window, WindowAttributes, WindowId};
 
-#[inline]
-fn smoothstep_f64(e0: f64, e1: f64, x: f64) -> f64 {
-    let t = ((x - e0) / (e1 - e0)).clamp(0.0, 1.0);
-    t * t * (3.0 - 2.0 * t)
-}
-
 pub fn build_camera_uniforms(
     mode: SimMode,
-    cam_x: f64,      // Slide: um | Heart: mm!
-    cam_y: f64,      // Slide: um | Heart: mm!
-    zoom: f64,       // Slide: px_per_um | Heart: px_per_mm!
+    cam_x: f64,      // Slide: um | Circulatory: mm
+    cam_y: f64,      // Slide: um | Circulatory: mm
+    zoom: f64,       // Slide: px_per_um | Circulatory: px_per_mm
     focus_z_um: f32,
     viewport_w: f32,
     viewport_h: f32,
     params: &SimParams,
     optics_mode: u32,
+    fluid_viz_mode: u32,
 ) -> CameraUniforms {
     match mode {
         SimMode::StillSlide => {
@@ -37,7 +32,6 @@ pub fn build_camera_uniforms(
                 world_size_um: [SLIDE_W_UM, SLIDE_H_UM],
                 px_per_um: zoom as f32,
                 px_per_mm: (zoom * 1000.0) as f32,
-                cell_blend: 1.0,
                 world_depth_um: SLIDE_DEPTH_UM,
                 focus_z_um,
                 dof_strength,
@@ -47,54 +41,35 @@ pub fn build_camera_uniforms(
                 heart_phase: params.heart_phase,
                 heart_bpm: params.heart_bpm,
                 selected_rbc: params.selected_rbc,
+                fluid_viz_mode,
                 brush_pos_x: params.brush_pos_um[0],
                 brush_pos_y: params.brush_pos_um[1],
                 brush_rad_um: params.brush_rad_um,
                 brush_mode: params.brush_mode,
-                periodic_rbcs: 0,
-                _p0: 0,
-                _p1: 0,
-                _p2: 0,
             }
         }
-        SimMode::HeartCirculatory => {
-            let px_per_mm = zoom;
-            let px_per_um = zoom / 1000.0;
-            // Seamless cross-fade from macro 120 mm heart blood -> true-scale 7.82 um 3D RBCs as you zoom past ~500-2200 px/mm!
-            let cell_blend = smoothstep_f64(550.0, 2200.0, px_per_mm) as f32;
-            // Exact f64 modulo reduction into the 240x240 um local cellular zoom window (ZERO float32 jitter!)
-            let patch = ZOOM_PATCH_UM as f64;
-            let local_x = (cam_x * 1000.0).rem_euclid(patch) as f32;
-            let local_y = (cam_y * 1000.0).rem_euclid(patch) as f32;
-            let dof_strength = ((px_per_um - 3.5) / 14.0).clamp(0.0, 1.0) as f32;
-
-            CameraUniforms {
-                cam_um: [local_x, local_y],
-                viewport: [viewport_w.max(1.0), viewport_h.max(1.0)],
-                heart_cam_mm: [cam_x as f32, cam_y as f32],
-                world_size_um: [ZOOM_PATCH_UM, ZOOM_PATCH_UM],
-                px_per_um: px_per_um as f32,
-                px_per_mm: px_per_mm as f32,
-                cell_blend,
-                world_depth_um: SLIDE_DEPTH_UM,
-                focus_z_um,
-                dof_strength,
-                time: params.time,
-                optics_mode,
-                sim_mode: 1,
-                heart_phase: params.heart_phase,
-                heart_bpm: params.heart_bpm,
-                selected_rbc: INVALID_ID,
-                brush_pos_x: 0.0,
-                brush_pos_y: 0.0,
-                brush_rad_um: 36.0,
-                brush_mode: 0,
-                periodic_rbcs: 1,
-                _p0: 0,
-                _p1: 0,
-                _p2: 0,
-            }
-        }
+        SimMode::HeartCirculatory => CameraUniforms {
+            cam_um: [SLIDE_W_UM * 0.5, SLIDE_H_UM * 0.5],
+            viewport: [viewport_w.max(1.0), viewport_h.max(1.0)],
+            heart_cam_mm: [cam_x as f32, cam_y as f32],
+            world_size_um: [SLIDE_W_UM, SLIDE_H_UM],
+            px_per_um: (zoom / 1000.0) as f32,
+            px_per_mm: zoom as f32,
+            world_depth_um: SLIDE_DEPTH_UM,
+            focus_z_um,
+            dof_strength: 0.0,
+            time: params.time,
+            optics_mode,
+            sim_mode: 1,
+            heart_phase: params.heart_phase,
+            heart_bpm: params.heart_bpm,
+            selected_rbc: INVALID_ID,
+            fluid_viz_mode,
+            brush_pos_x: 0.0,
+            brush_pos_y: 0.0,
+            brush_rad_um: 36.0,
+            brush_mode: 0,
+        },
     }
 }
 
@@ -130,11 +105,6 @@ fn compute_scale_bar(px_per_um: f64) -> (f32, String) {
             }
         }
     }
-    if best_err.is_infinite() {
-        let (len_um, label) = if px_per_um > 25.0 { CANDIDATES_UM[0] } else { *CANDIDATES_UM.last().unwrap() };
-        best_px = (len_um * px_per_um).clamp(40.0, 260.0);
-        best_label = label;
-    }
     (best_px as f32, best_label.to_string())
 }
 
@@ -153,7 +123,6 @@ struct GpuState {
     egui_renderer: egui_wgpu::Renderer,
 
     mode: SimMode,
-    // Slide mode: um & px_per_um | Heart mode: mm & px_per_mm
     cam_x: f64,
     cam_y: f64,
     zoom: f64,
@@ -161,17 +130,16 @@ struct GpuState {
     target_cam_y: f64,
     target_zoom: f64,
     smooth_teleport: bool,
-    focus_z_um: f32,
 
-    // Exact real-time wall-clock time scaling (1.0 = exact real-time!)
+    focus_z_um: f32,
     time_scale: f64,
     last_frame_t: Instant,
-
     optics_mode: u32,
+    fluid_viz_mode: u32,
     paused: bool,
     hud_visible: bool,
-
     modifiers: Modifiers,
+
     dragging_left: bool,
     dragging_right: bool,
     drag_moved: bool,
@@ -238,9 +206,8 @@ impl GpuState {
         };
         surface.configure(&device, &config);
 
-        // Open on the new Hyper-Realistic 120 mm Human Heart Circulatory view (Tab switches to Still Microscope Slide anytime!)
         let mode = SimMode::HeartCirculatory;
-        let sim = Simulation::new(&device, &queue, 2026_0801, mode);
+        let sim = Simulation::new(&device, &queue, 2026_0901, mode);
         let renderer = SlideRenderer::new(&device, &sim, format, config.width, config.height);
         let stats = sim.read_stats(&device, &queue);
 
@@ -255,8 +222,8 @@ impl GpuState {
         );
         let egui_renderer = egui_wgpu::Renderer::new(&device, format, None, 1, false);
 
-        let fit_mm = ((config.width as f64 * 0.90) / HEART_WORLD_W_MM as f64)
-            .min((config.height as f64 * 0.90) / HEART_WORLD_H_MM as f64);
+        let fit_mm = ((config.width as f64 * 0.94) / HEART_WORLD_W_MM as f64)
+            .min((config.height as f64 * 0.94) / HEART_WORLD_H_MM as f64);
 
         let now = Instant::now();
         Self {
@@ -279,9 +246,10 @@ impl GpuState {
             target_zoom: fit_mm,
             smooth_teleport: false,
             focus_z_um: SLIDE_DEPTH_UM * 0.5,
-            time_scale: 1.0, // Exact 1x Real-Time!
+            time_scale: 1.0,
             last_frame_t: now,
             optics_mode: 0,
+            fluid_viz_mode: 0,
             paused: false,
             hud_visible: true,
             modifiers: Modifiers::default(),
@@ -304,15 +272,15 @@ impl GpuState {
         match self.mode {
             SimMode::StillSlide => ((self.config.width as f64 * 0.92) / SLIDE_W_UM as f64)
                 .min((self.config.height as f64 * 0.92) / SLIDE_H_UM as f64),
-            SimMode::HeartCirculatory => ((self.config.width as f64 * 0.90) / HEART_WORLD_W_MM as f64)
-                .min((self.config.height as f64 * 0.90) / HEART_WORLD_H_MM as f64),
+            SimMode::HeartCirculatory => ((self.config.width as f64 * 0.94) / HEART_WORLD_W_MM as f64)
+                .min((self.config.height as f64 * 0.94) / HEART_WORLD_H_MM as f64),
         }
     }
 
     fn zoom_bounds(&self) -> (f64, f64) {
         match self.mode {
             SimMode::StillSlide => (0.9, 55.0),
-            SimMode::HeartCirculatory => (2.5, 28_000.0), // 280 mm full heart -> 50 um cellular view inside any valve!
+            SimMode::HeartCirculatory => (2.2, 32.0), // Full 340 mm closed loop -> close-up on individual valves!
         }
     }
 
@@ -386,18 +354,7 @@ impl GpuState {
             }
         }
 
-        // In Heart mode, couple the live cellular zoom window to exact local instantaneous blood velocity!
-        if self.mode == SimMode::HeartCirculatory {
-            let active = self.zoom > 500.0;
-            self.sim.params.zoom_active = if active { 1.0 } else { 0.0 };
-            if active {
-                self.sim.params.zoom_flow_mm_s = sample_heart_flow_mm_s(
-                    [self.cam_x as f32, self.cam_y as f32],
-                    self.sim.params.heart_phase,
-                );
-            }
-            self.sim.params.brush_mode = 0;
-        } else if self.dragging_right {
+        if self.mode == SimMode::StillSlide && self.dragging_right {
             let w = self.screen_to_world(self.cursor_pos[0], self.cursor_pos[1]);
             let vx = ((w[0] - self.last_brush_world[0]) * 14.0).clamp(-90.0, 90.0) as f32;
             let vy = ((w[1] - self.last_brush_world[1]) * 14.0).clamp(-90.0, 90.0) as f32;
@@ -410,13 +367,12 @@ impl GpuState {
             self.sim.params.brush_mode = 0;
         }
 
-        // EXACT REAL-TIME WALL-CLOCK STEPPING (1x = real stopwatch time!)
         if !self.paused {
             self.sim.step_seconds(&self.device, &self.queue, real_dt * self.time_scale);
         }
 
         self.frame_count += 1;
-        if self.frame_count % 24 == 0 {
+        if self.frame_count % 12 == 0 {
             self.stats = self.sim.read_stats(&self.device, &self.queue);
             if self.mode == SimMode::StillSlide && self.sim.params.selected_rbc != INVALID_ID {
                 let rbcs = self.sim.read_all_rbcs(&self.device, &self.queue);
@@ -455,6 +411,7 @@ impl GpuState {
             self.config.height as f32,
             &self.sim.params,
             self.optics_mode,
+            self.fluid_viz_mode,
         );
 
         let raw_input = self.egui_state.take_egui_input(&self.window);
@@ -464,7 +421,6 @@ impl GpuState {
         let mut req_clear_sel = false;
 
         let full_output = self.egui_ctx.run(raw_input, |ctx| {
-            // Dynamic real-world scale bar (mm <-> um seamlessly!)
             let (bar_px, bar_label) = compute_scale_bar(cam.px_per_um as f64);
             let fov_um = self.config.width as f64 / (cam.px_per_um as f64).max(1e-6);
             let fov_text = if fov_um >= 1_500.0 {
@@ -472,19 +428,16 @@ impl GpuState {
             } else {
                 format!("FOV {:.0} µm", fov_um)
             };
-            let (phase_lbl, lv_p, ao_p, _) = wiggers_hud_info(self.sim.params.heart_phase);
+            let phase_lbl = cardiac_phase_label(self.sim.params.heart_phase);
             let subtitle = match self.mode {
                 SimMode::StillSlide => format!(
                     "Still Microscope Slide · Focus Z = {:.1} µm · {:.2}× Real-Time",
                     self.focus_z_um, self.time_scale
                 ),
-                SimMode::HeartCirculatory => {
-                    if cam.cell_blend > 0.5 {
-                        format!("Zoomed Inside 120 mm Heart · True-Scale 7.82 µm 3D RBCs · {}× Speed", self.time_scale)
-                    } else {
-                        format!("120 mm Anatomical Human Heart · {:.0} BPM · {phase_lbl}", self.sim.params.heart_bpm)
-                    }
-                }
+                SimMode::HeartCirculatory => format!(
+                    "Closed-Loop Navier-Stokes Circulation · {:.0} BPM · {phase_lbl}",
+                    self.sim.params.heart_bpm
+                ),
             };
 
             egui::Area::new(egui::Id::new("scale_bar_overlay"))
@@ -522,18 +475,18 @@ impl GpuState {
                 return;
             }
 
-            egui::Window::new("Primordial · Human Heart & Erythrocytes")
+            egui::Window::new("Primordial · Cardiovascular & Erythrocyte Sim")
                 .default_pos([14.0, 14.0])
-                .default_width(312.0)
+                .default_width(322.0)
                 .resizable(false)
                 .show(ctx, |ui| {
                     ui.horizontal(|ui| {
                         let mut m = self.mode;
+                        if ui.selectable_value(&mut m, SimMode::HeartCirculatory, "Closed-Loop Heart (CFD)").changed() {
+                            req_mode = Some(SimMode::HeartCirculatory);
+                        }
                         if ui.selectable_value(&mut m, SimMode::StillSlide, "Microscope Slide").changed() {
                             req_mode = Some(SimMode::StillSlide);
-                        }
-                        if ui.selectable_value(&mut m, SimMode::HeartCirculatory, "120 mm Human Heart").changed() {
-                            req_mode = Some(SimMode::HeartCirculatory);
                         }
                     });
                     ui.separator();
@@ -550,7 +503,6 @@ impl GpuState {
                         ui.label(egui::RichText::new("[H] Hide").weak().size(11.0));
                     });
 
-                    // Real-Time Speed Selector (exact stopwatch 1x, slow-mo 0.1x/0.25x, fast 2x/4x/8x/16x!)
                     ui.separator();
                     ui.label(egui::RichText::new("Simulation Speed (Real-Time Clock):").strong().size(12.0));
                     ui.horizontal_wrapped(|ui| {
@@ -596,22 +548,39 @@ impl GpuState {
                             ));
                         }
                         SimMode::HeartCirculatory => {
-                            ui.label(egui::RichText::new("Anatomical Views (Scroll or Keys 1–4):").strong().size(12.0));
+                            ui.horizontal(|ui| {
+                                ui.label(egui::RichText::new("Fluid View [V]:").strong().size(12.0));
+                                ui.selectable_value(&mut self.fluid_viz_mode, 0, "Blood");
+                                ui.selectable_value(&mut self.fluid_viz_mode, 1, "Velocity");
+                                ui.selectable_value(&mut self.fluid_viz_mode, 2, "Pressure");
+                            });
                             ui.horizontal_wrapped(|ui| {
-                                if ui.button("Full Heart & Vessels").clicked() { req_teleport = Some("full"); }
-                                if ui.button("4 Chambers & Valves").clicked() { req_teleport = Some("chambers"); }
-                                if ui.button("Aortic Valve").clicked() { req_teleport = Some("aortic"); }
-                                if ui.button("Zoom to 7.8 µm RBCs").clicked() { req_teleport = Some("rbcs"); }
+                                if ui.button("Full Closed Loop").clicked() { req_teleport = Some("full"); }
+                                if ui.button("Heart & 4 Valves").clicked() { req_teleport = Some("heart"); }
+                                if ui.button("Valves Close-Up").clicked() { req_teleport = Some("valves"); }
                             });
                             ui.add_space(4.0);
-                            ui.add(egui::Slider::new(&mut self.sim.params.heart_bpm, 40.0..=160.0).text("Heart Rate (BPM)"));
+                            ui.add(egui::Slider::new(&mut self.sim.params.heart_bpm, 35.0..=160.0).text("Heart Rate (BPM)"));
                             ui.separator();
+                            let v = self.stats.valves;
                             ui.label(egui::RichText::new(phase_lbl).strong().color(egui::Color32::from_rgb(245, 190, 175)));
                             ui.label(format!(
-                                "LV Pressure: {:.0} mmHg  |  Aorta: {:.0} mmHg\nPeak Jet: {:.0} cm/s  |  Avg Flow: {:.0} cm/s",
-                                lv_p, ao_p, self.stats.max_flow_cm_s, self.stats.mean_flow_cm_s
+                                "LV: {:.0} mmHg  |  Aorta: {:.0} mmHg\nRV: {:.0} mmHg  |  Pulm Art: {:.0} mmHg\nPeak Jet: {:.0} cm/s  |  Mean Flow: {:.0} cm/s",
+                                v.chamber_p[0], v.chamber_p[1],
+                                v.chamber_p[2], v.chamber_p[3],
+                                self.stats.max_flow_cm_s, self.stats.mean_flow_cm_s
                             ));
-                            ui.label(egui::RichText::new("Scroll deep into any chamber or vessel to resolve real 7.82 µm 3D RBCs").weak().size(11.0));
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "Valves (FSI): Tr {:3.0}% · Pu {:3.0}% · Mi {:3.0}% · Ao {:3.0}%",
+                                    v.open_frac[0] * 100.0,
+                                    v.open_frac[1] * 100.0,
+                                    v.open_frac[2] * 100.0,
+                                    v.open_frac[3] * 100.0,
+                                ))
+                                .weak()
+                                .size(11.0),
+                            );
                         }
                     }
                 });
@@ -655,9 +624,8 @@ impl GpuState {
                 (SimMode::StillSlide, "field") => self.teleport_to(self.cam_x.clamp(60.0, 740.0), self.cam_y.clamp(60.0, 440.0), self.config.width as f64 / 140.0),
                 (SimMode::StillSlide, "close") => self.teleport_to(self.cam_x.clamp(30.0, 770.0), self.cam_y.clamp(30.0, 470.0), self.config.width as f64 / 56.0),
                 (SimMode::HeartCirculatory, "full") => self.teleport_to(HEART_WORLD_W_MM as f64 * 0.5, HEART_WORLD_H_MM as f64 * 0.5, self.fit_zoom()),
-                (SimMode::HeartCirculatory, "chambers") => self.teleport_to(138.0, 114.0, (self.config.height as f64) / 118.0),
-                (SimMode::HeartCirculatory, "aortic") => self.teleport_to(146.0, 88.0, (self.config.height as f64) / 48.0),
-                (SimMode::HeartCirculatory, "rbcs") => self.teleport_to(145.0, 68.0, 12_000.0),
+                (SimMode::HeartCirculatory, "heart") => self.teleport_to(170.0, 108.0, (self.config.height as f64) / 115.0),
+                (SimMode::HeartCirculatory, "valves") => self.teleport_to(168.0, 98.0, (self.config.height as f64) / 62.0),
                 _ => {}
             }
         }
@@ -670,7 +638,7 @@ impl GpuState {
         };
 
         let mut enc = self.device.create_command_encoder(&Default::default());
-        self.renderer.render(&self.device, &mut enc, &self.queue, &self.sim, &view, self.config.width, self.config.height, &cam);
+        self.renderer.encode_render(&self.device, &mut enc, &self.queue, &self.sim, &view, self.config.width, self.config.height, &cam);
 
         for (id, delta) in &full_output.textures_delta.set {
             self.egui_renderer.update_texture(&self.device, &self.queue, *id, delta);
@@ -707,7 +675,7 @@ impl ApplicationHandler for AppHandler {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.state.is_none() {
             let attrs = WindowAttributes::default()
-                .with_title("Primordial — True-Scale 120 mm Human Heart & 3D Red Blood Cell Simulation")
+                .with_title("Primordial — Closed-Loop Navier-Stokes Circulation & 3D Erythrocytes")
                 .with_inner_size(PhysicalSize::new(1520, 920));
             let window = Arc::new(event_loop.create_window(attrs).expect("create window"));
             self.state = Some(GpuState::new(window));
@@ -731,6 +699,19 @@ impl ApplicationHandler for AppHandler {
                         KeyCode::Space => st.paused = !st.paused,
                         KeyCode::KeyH => st.hud_visible = !st.hud_visible,
                         KeyCode::KeyO => st.optics_mode = (st.optics_mode + 1) % 3,
+                        KeyCode::KeyV => st.fluid_viz_mode = (st.fluid_viz_mode + 1) % 3,
+                        KeyCode::BracketLeft => {
+                            const SPEEDS: &[f64] = &[0.1, 0.25, 1.0, 2.0, 4.0, 8.0, 16.0];
+                            if let Some(i) = SPEEDS.iter().position(|&s| (s - st.time_scale).abs() < 0.01) {
+                                st.time_scale = SPEEDS[i.saturating_sub(1)];
+                            }
+                        }
+                        KeyCode::BracketRight => {
+                            const SPEEDS: &[f64] = &[0.1, 0.25, 1.0, 2.0, 4.0, 8.0, 16.0];
+                            if let Some(i) = SPEEDS.iter().position(|&s| (s - st.time_scale).abs() < 0.01) {
+                                st.time_scale = SPEEDS[(i + 1).min(SPEEDS.len() - 1)];
+                            }
+                        }
                         KeyCode::Tab => {
                             let next = if st.mode == SimMode::StillSlide { SimMode::HeartCirculatory } else { SimMode::StillSlide };
                             st.switch_mode(next);
@@ -744,15 +725,12 @@ impl ApplicationHandler for AppHandler {
                         }
                         KeyCode::Digit2 => match st.mode {
                             SimMode::StillSlide => st.teleport_to(st.cam_x.clamp(60.0, 740.0), st.cam_y.clamp(60.0, 440.0), st.config.width as f64 / 140.0),
-                            SimMode::HeartCirculatory => st.teleport_to(138.0, 114.0, (st.config.height as f64) / 118.0),
+                            SimMode::HeartCirculatory => st.teleport_to(170.0, 108.0, (st.config.height as f64) / 115.0),
                         },
                         KeyCode::Digit3 => match st.mode {
                             SimMode::StillSlide => st.teleport_to(st.cam_x.clamp(30.0, 770.0), st.cam_y.clamp(30.0, 470.0), st.config.width as f64 / 56.0),
-                            SimMode::HeartCirculatory => st.teleport_to(146.0, 88.0, (st.config.height as f64) / 48.0),
+                            SimMode::HeartCirculatory => st.teleport_to(168.0, 98.0, (st.config.height as f64) / 62.0),
                         },
-                        KeyCode::Digit4 if st.mode == SimMode::HeartCirculatory => {
-                            st.teleport_to(145.0, 68.0, 12_000.0);
-                        }
                         KeyCode::Escape => {
                             st.inspected_rbc = None;
                             st.sim.params.selected_rbc = INVALID_ID;

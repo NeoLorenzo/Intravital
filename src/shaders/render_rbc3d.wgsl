@@ -22,31 +22,12 @@ fn vs_main(
     out.rel_um = vec2<f32>(0.0);
     out.cid = INVALID_ID;
 
-    if (cam.cell_blend < 0.005) { return out; }
+    if (cam.sim_mode != 0u || inst >= MAX_RBCS) { return out; }
 
-    var cid = inst;
-    var rel_c = vec2<f32>(0.0);
-
-    if (cam.periodic_rbcs != 0u) {
-        // Seamless 3x3 tiled 240x240 um cellular window when zoomed inside the 120 mm human heart!
-        let cell_n = 720u;
-        cid = inst % cell_n;
-        let tile_i = inst / cell_n;
-        if (tile_i >= 9u) { return out; }
-        let tx = i32(tile_i % 3u) - 1;
-        let ty = i32(tile_i / 3u) - 1;
-        let c = rbcs[cid];
-        if (c.state.x == 0u) { return out; }
-        rel_c = wrap_delta(c.pos_r.xy - cam.cam_um, ZOOM_PATCH_UM)
-              + vec2<f32>(f32(tx) * ZOOM_PATCH_UM, f32(ty) * ZOOM_PATCH_UM);
-    } else {
-        if (cid >= MAX_RBCS) { return out; }
-        let c = rbcs[cid];
-        if (c.state.x == 0u) { return out; }
-        rel_c = c.pos_r.xy - cam.cam_um;
-    }
-
+    let cid = inst;
     let c = rbcs[cid];
+    if (c.state.x == 0u) { return out; }
+    let rel_c = c.pos_r.xy - cam.cam_um;
     let rad_pad = c.pos_r.w * 1.24;
     let half_vw = (cam.viewport * 0.5) / max(cam.px_per_um, 1e-4) + vec2<f32>(rad_pad);
     if (abs(rel_c.x) > half_vw.x || abs(rel_c.y) > half_vw.y) {
@@ -94,9 +75,9 @@ fn eval_rbc_3d(
     if (r_xy2 * inv_r2 > 1.12) { return -(sqrt(r_xy2) - rad); }
 
     let r_xy = sqrt(r_xy2);
-    // Cheap trig-free-ish 2-harmonic ATP flicker modulation
+    // Subtle physiological ~0.8 Hz nanoscale ATP membrane breathing (ZERO jittery shimmer!)
     let ang = atan2(v, u);
-    let flick = 1.0 + 0.008 * sin(time * 11.0 + ang * 2.0 + phase) + 0.005 * sin(time * 19.0 - ang * 3.0 + phase);
+    let flick = 1.0 + 0.004 * sin(time * 4.8 + ang * 2.0 + phase) + 0.0025 * sin(time * 7.5 - ang * 3.0 + phase);
     let r_eff = rad * flick;
     let rho = r_xy / max(r_eff, 0.5);
     if (rho >= 1.0) { return -(rho - 1.0) * r_eff; }
@@ -131,9 +112,9 @@ fn march_rbc_fast(
 ) -> vec4<f32> {
     let rad = c.pos_r.w;
 
-    // FAST PATH 1: Near-flat RBC (|nz| > 0.88 -> viewing ray is along disc normal, ZERO loop!)
+    // FAST PATH 1: Flat RBC (|nz| > 0.96 -> viewing ray aligns with disc normal, ZERO visual pop at threshold!)
     let anz = abs(n_ax.z);
-    if (anz > 0.88 && c.indent.w < 0.02) {
+    if (anz > 0.96 && c.indent.w < 0.015) {
         let p_w = vec3<f32>(rel_um, 0.0);
         let p_loc = vec3<f32>(dot(p_w, u_ax), dot(p_w, v_ax), 0.0);
         let h_half = eval_rbc_3d(p_loc, rad, c.deform, c.indent, c.traits.y, c.omega_ph.w, cam.time);

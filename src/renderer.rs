@@ -48,25 +48,21 @@ impl SlideRenderer {
             heart_cam_mm: [HEART_WORLD_W_MM * 0.5, HEART_WORLD_H_MM * 0.5],
             world_size_um: [SLIDE_W_UM, SLIDE_H_UM],
             px_per_um: 10.5,
-            px_per_mm: 4.2,
-            cell_blend: 1.0,
+            px_per_mm: 4.0,
             world_depth_um: SLIDE_DEPTH_UM,
             focus_z_um: SLIDE_DEPTH_UM * 0.5,
             dof_strength: 1.0,
             time: 0.0,
             optics_mode: 0,
-            sim_mode: 0,
-            heart_phase: 0.0,
+            sim_mode: 1,
+            heart_phase: 0.24,
             heart_bpm: 72.0,
             selected_rbc: INVALID_ID,
+            fluid_viz_mode: 0,
             brush_pos_x: 0.0,
             brush_pos_y: 0.0,
             brush_rad_um: 36.0,
             brush_mode: 0,
-            periodic_rbcs: 0,
-            _p0: 0,
-            _p1: 0,
-            _p2: 0,
         };
         let cam_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("camera_uniforms"),
@@ -130,22 +126,30 @@ impl SlideRenderer {
         });
         let bgl_comp = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("bgl_comp"),
-            entries: &[u_ent(0), tex_ent(1), tex_ent(2), tex_ent(3)],
+            entries: &[
+                u_ent(0),
+                tex_ent(1),
+                tex_ent(2),
+                tex_ent(3),
+                ro_buf(4, wgpu::ShaderStages::FRAGMENT),
+                ro_buf(5, wgpu::ShaderStages::FRAGMENT),
+                ro_buf(6, wgpu::ShaderStages::FRAGMENT),
+            ],
         });
 
         let additive = wgpu::BlendState {
             color: wgpu::BlendComponent { src_factor: wgpu::BlendFactor::One, dst_factor: wgpu::BlendFactor::One, operation: wgpu::BlendOperation::Add },
             alpha: wgpu::BlendComponent { src_factor: wgpu::BlendFactor::One, dst_factor: wgpu::BlendFactor::One, operation: wgpu::BlendOperation::Add },
         };
-        let depth_less = Some(wgpu::DepthStencilState {
+        let depth_st = wgpu::DepthStencilState {
             format: wgpu::TextureFormat::Depth32Float,
             depth_write_enabled: true,
-            depth_compare: wgpu::CompareFunction::Less,
+            depth_compare: wgpu::CompareFunction::LessEqual,
             stencil: wgpu::StencilState::default(),
             bias: wgpu::DepthBiasState::default(),
-        });
+        };
 
-        let mk_pipe = |label: &str, bgl: &wgpu::BindGroupLayout, sh: &wgpu::ShaderModule, fs_entry: &str, blend: Option<wgpu::BlendState>, ds: Option<wgpu::DepthStencilState>, fmt: wgpu::TextureFormat| {
+        let mk_rp = |label: &str, bgl: &wgpu::BindGroupLayout, module: &wgpu::ShaderModule, fs: &str, fmt: wgpu::TextureFormat, blend: Option<wgpu::BlendState>, depth: Option<wgpu::DepthStencilState>| {
             let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some(label),
                 bind_group_layouts: &[bgl],
@@ -154,59 +158,47 @@ impl SlideRenderer {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some(label),
                 layout: Some(&pl),
-                vertex: wgpu::VertexState { module: sh, entry_point: Some("vs_main"), buffers: &[], compilation_options: Default::default() },
+                vertex: wgpu::VertexState { module, entry_point: Some("vs_main"), buffers: &[], compilation_options: Default::default() },
                 fragment: Some(wgpu::FragmentState {
-                    module: sh,
-                    entry_point: Some(fs_entry),
+                    module,
+                    entry_point: Some(fs),
                     targets: &[Some(wgpu::ColorTargetState { format: fmt, blend, write_mask: wgpu::ColorWrites::ALL })],
                     compilation_options: Default::default(),
                 }),
                 primitive: wgpu::PrimitiveState::default(),
-                depth_stencil: ds,
+                depth_stencil: depth,
                 multisample: wgpu::MultisampleState::default(),
                 multiview: None,
                 cache: None,
             })
         };
 
-        let rbc_absorb_pipe = mk_pipe("rbc_absorb", &bgl_rbc, &rbc_sh, "fs_absorb", Some(additive), None, wgpu::TextureFormat::Rgba16Float);
-        let rbc_front_pipe  = mk_pipe("rbc_front",  &bgl_rbc, &rbc_sh, "fs_front",  None, depth_less.clone(), wgpu::TextureFormat::Rgba16Float);
-        let pls_absorb_pipe = mk_pipe("pls_absorb", &bgl_pls, &pls_sh, "fs_absorb", Some(additive), None, wgpu::TextureFormat::Rgba16Float);
-        let pls_front_pipe  = mk_pipe("pls_front",  &bgl_pls, &pls_sh, "fs_front",  None, depth_less, wgpu::TextureFormat::Rgba16Float);
-        let parcel_pipe     = mk_pipe("parcel_pipe",&bgl_prc, &prc_sh, "fs_main",   Some(additive), None, wgpu::TextureFormat::Rgba16Float);
-        let comp_pipe       = mk_pipe("comp_pipe",  &bgl_comp,&comp_sh,"fs_main",   None, None, target_format);
+        let rbc_absorb_pipe = mk_rp("rbc_absorb", &bgl_rbc, &rbc_sh, "fs_absorb", wgpu::TextureFormat::Rgba16Float, Some(additive), None);
+        let rbc_front_pipe = mk_rp("rbc_front", &bgl_rbc, &rbc_sh, "fs_front", wgpu::TextureFormat::Rgba16Float, None, Some(depth_st.clone()));
+        let pls_absorb_pipe = mk_rp("pls_absorb", &bgl_pls, &pls_sh, "fs_absorb", wgpu::TextureFormat::Rgba16Float, Some(additive), None);
+        let pls_front_pipe = mk_rp("pls_front", &bgl_pls, &pls_sh, "fs_front", wgpu::TextureFormat::Rgba16Float, None, Some(depth_st));
+        let parcel_pipe = mk_rp("parcel_pipe", &bgl_prc, &prc_sh, "fs_main", wgpu::TextureFormat::Rgba16Float, Some(additive), None);
+        let comp_pipe = mk_rp("comp_pipe", &bgl_comp, &comp_sh, "fs_main", target_format, None, None);
 
-        let (ra, rb) = sim.rbcs_buffers();
-        let mk_rbc_bg = |buf: &wgpu::Buffer| {
+        let mk_bg2 = |label: &str, layout: &wgpu::BindGroupLayout, b1: &wgpu::Buffer| {
             device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("bg_rbc"),
-                layout: &bgl_rbc,
+                label: Some(label),
+                layout,
                 entries: &[
                     wgpu::BindGroupEntry { binding: 0, resource: cam_buf.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 1, resource: buf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 1, resource: b1.as_entire_binding() },
                 ],
             })
         };
-        let rbc_bgs = [mk_rbc_bg(ra), mk_rbc_bg(rb)];
 
-        let plasma_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("bg_pls"),
-            layout: &bgl_pls,
-            entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: cam_buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 1, resource: sim.plasma_buffer().as_entire_binding() },
-            ],
-        });
-        let parcel_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("bg_prc"),
-            layout: &bgl_prc,
-            entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: cam_buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 1, resource: sim.parcels_buffer().as_entire_binding() },
-            ],
-        });
+        let rbc_bgs = [
+            mk_bg2("rbc_bg_a", &bgl_rbc, &sim.rbcs_a),
+            mk_bg2("rbc_bg_b", &bgl_rbc, &sim.rbcs_b),
+        ];
+        let plasma_bg = mk_bg2("plasma_bg", &bgl_pls, &sim.plasma_buf);
+        let parcel_bg = mk_bg2("parcel_bg", &bgl_prc, &sim.parcels_buf);
 
-        let targets = Self::create_targets(device, &bgl_comp, &cam_buf, width.max(1), height.max(1));
+        let targets = Self::create_targets(device, &bgl_comp, &cam_buf, sim, width.max(1), height.max(1));
 
         Self {
             cam_buf,
@@ -229,70 +221,70 @@ impl SlideRenderer {
         device: &wgpu::Device,
         bgl_comp: &wgpu::BindGroupLayout,
         cam_buf: &wgpu::Buffer,
+        sim: &Simulation,
         width: u32,
         height: u32,
     ) -> RenderTargets {
-        let mk = |label: &str, fmt: wgpu::TextureFormat, usage: wgpu::TextureUsages| {
-            device.create_texture(&wgpu::TextureDescriptor {
+        let mk_tex = |label: &str, format: wgpu::TextureFormat| {
+            let tex = device.create_texture(&wgpu::TextureDescriptor {
                 label: Some(label),
                 size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
                 mip_level_count: 1,
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
-                format: fmt,
-                usage,
+                format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
                 view_formats: &[],
-            })
+            });
+            let view = tex.create_view(&Default::default());
+            (tex, view)
         };
-        let u_rt = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING;
-        let absorb_tex = mk("tex_absorb", wgpu::TextureFormat::Rgba16Float, u_rt);
-        let front_tex = mk("tex_front", wgpu::TextureFormat::Rgba16Float, u_rt);
-        let depth_tex = mk("tex_depth", wgpu::TextureFormat::Depth32Float, wgpu::TextureUsages::RENDER_ATTACHMENT);
-        let parcel_tex = mk("tex_parcels", wgpu::TextureFormat::Rgba16Float, u_rt);
-
-        let absorb_view = absorb_tex.create_view(&Default::default());
-        let front_view = front_tex.create_view(&Default::default());
-        let depth_view = depth_tex.create_view(&Default::default());
-        let parcel_view = parcel_tex.create_view(&Default::default());
+        let (_absorb_tex, absorb_view) = mk_tex("absorb_tex", wgpu::TextureFormat::Rgba16Float);
+        let (_front_tex, front_view) = mk_tex("front_tex", wgpu::TextureFormat::Rgba16Float);
+        let (_depth_tex, depth_view) = mk_tex("depth_tex", wgpu::TextureFormat::Depth32Float);
+        let (_parcel_tex, parcel_view) = mk_tex("parcel_tex", wgpu::TextureFormat::Rgba16Float);
 
         let comp_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("bg_comp"),
+            label: Some("comp_bg"),
             layout: bgl_comp,
             entries: &[
                 wgpu::BindGroupEntry { binding: 0, resource: cam_buf.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&absorb_view) },
                 wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&front_view) },
                 wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&parcel_view) },
+                wgpu::BindGroupEntry { binding: 4, resource: sim.fluid_vel_a.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 5, resource: sim.fluid_pres_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 6, resource: sim.valve_buf.as_entire_binding() },
             ],
         });
 
         RenderTargets {
             width,
             height,
-            _absorb_tex: absorb_tex,
+            _absorb_tex,
             absorb_view,
-            _front_tex: front_tex,
+            _front_tex,
             front_view,
-            _depth_tex: depth_tex,
+            _depth_tex,
             depth_view,
-            _parcel_tex: parcel_tex,
+            _parcel_tex,
             parcel_view,
             comp_bg,
         }
     }
 
-    pub fn ensure_size(&mut self, device: &wgpu::Device, width: u32, height: u32) {
+    pub fn resize(&mut self, device: &wgpu::Device, sim: &Simulation, width: u32, height: u32) {
         let w = width.max(1);
         let h = height.max(1);
         if self.targets.width != w || self.targets.height != h {
-            self.targets = Self::create_targets(device, &self.bgl_comp, &self.cam_buf, w, h);
+            self.targets = Self::create_targets(device, &self.bgl_comp, &self.cam_buf, sim, w, h);
         }
     }
 
-    pub fn render(
+    pub fn encode_render(
         &mut self,
         device: &wgpu::Device,
-        encoder: &mut wgpu::CommandEncoder,
+        enc: &mut wgpu::CommandEncoder,
         queue: &wgpu::Queue,
         sim: &Simulation,
         target_view: &wgpu::TextureView,
@@ -300,71 +292,57 @@ impl SlideRenderer {
         height: u32,
         cam: &CameraUniforms,
     ) {
-        self.ensure_size(device, width, height);
+        self.resize(device, sim, width, height);
         queue.write_buffer(&self.cam_buf, 0, bytemuck::bytes_of(cam));
 
-        let rp_idx = sim.rbc_ping;
-        let rbc_instances = if cam.periodic_rbcs != 0 { 720 * 9 } else { sim.params.rbc_count };
-
-        // Pass 1A: Beer-Lambert Multi-Layer Absorption (only when cellular scale is visible!)
-        {
-            let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("absorb_pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &self.targets.absorb_view,
-                    resolve_target: None,
-                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
-                })],
-                depth_stencil_attachment: None,
-                occlusion_query_set: None,
-                timestamp_writes: None,
-            });
-            if cam.cell_blend > 0.005 {
+        if cam.sim_mode == 0 {
+            let rbc_bg = &self.rbc_bgs[sim.rbc_ping];
+            {
+                let mut rp = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("absorb_pass"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &self.targets.absorb_view,
+                        resolve_target: None,
+                        ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                });
                 rp.set_pipeline(&self.rbc_absorb_pipe);
-                rp.set_bind_group(0, &self.rbc_bgs[rp_idx], &[]);
-                rp.draw(0..6, 0..rbc_instances);
+                rp.set_bind_group(0, rbc_bg, &[]);
+                rp.draw(0..6, 0..sim.params.rbc_count);
 
-                if cam.sim_mode == 0 {
-                    rp.set_pipeline(&self.pls_absorb_pipe);
-                    rp.set_bind_group(0, &self.plasma_bg, &[]);
-                    rp.draw(0..6, 0..sim.params.plasma_count);
-                }
+                rp.set_pipeline(&self.pls_absorb_pipe);
+                rp.set_bind_group(0, &self.plasma_bg, &[]);
+                rp.draw(0..6, 0..sim.params.plasma_count);
             }
-        }
-
-        // Pass 1B: Hardware Depth-Tested Front-Surface-Only Pass (kills X-ray ghosting!)
-        {
-            let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("front_depth_pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &self.targets.front_view,
-                    resolve_target: None,
-                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
-                })],
-                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: &self.targets.depth_view,
-                    depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: wgpu::StoreOp::Store }),
-                    stencil_ops: None,
-                }),
-                occlusion_query_set: None,
-                timestamp_writes: None,
-            });
-            if cam.cell_blend > 0.005 {
+            {
+                let mut rp = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("front_pass"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &self.targets.front_view,
+                        resolve_target: None,
+                        ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
+                    })],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view: &self.targets.depth_view,
+                        depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: wgpu::StoreOp::Store }),
+                        stencil_ops: None,
+                    }),
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                });
                 rp.set_pipeline(&self.rbc_front_pipe);
-                rp.set_bind_group(0, &self.rbc_bgs[rp_idx], &[]);
-                rp.draw(0..6, 0..rbc_instances);
+                rp.set_bind_group(0, rbc_bg, &[]);
+                rp.draw(0..6, 0..sim.params.rbc_count);
 
-                if cam.sim_mode == 0 {
-                    rp.set_pipeline(&self.pls_front_pipe);
-                    rp.set_bind_group(0, &self.plasma_bg, &[]);
-                    rp.draw(0..6, 0..sim.params.plasma_count);
-                }
+                rp.set_pipeline(&self.pls_front_pipe);
+                rp.set_bind_group(0, &self.plasma_bg, &[]);
+                rp.draw(0..6, 0..sim.params.plasma_count);
             }
-        }
-
-        // Pass 1C: 24,000 Hemodynamic Blood Flow Streaks inside the 120 mm Human Heart
-        {
-            let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        } else {
+            let mut rp = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("parcel_pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: &self.targets.parcel_view,
@@ -372,19 +350,16 @@ impl SlideRenderer {
                     ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
                 })],
                 depth_stencil_attachment: None,
-                occlusion_query_set: None,
                 timestamp_writes: None,
+                occlusion_query_set: None,
             });
-            if cam.sim_mode == 1 && cam.cell_blend < 0.96 {
-                rp.set_pipeline(&self.parcel_pipe);
-                rp.set_bind_group(0, &self.parcel_bg, &[]);
-                rp.draw(0..6, 0..sim.params.parcel_count);
-            }
+            rp.set_pipeline(&self.parcel_pipe);
+            rp.set_bind_group(0, &self.parcel_bg, &[]);
+            rp.draw(0..6, 0..sim.params.parcel_count);
         }
 
-        // Pass 2: Master Compositor (Still Slide OR 120 mm Anatomical Heart + Seamless Zoom to 7.82 um RBCs!)
         {
-            let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            let mut rp = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("composite_pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: target_view,
@@ -392,13 +367,28 @@ impl SlideRenderer {
                     ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
                 })],
                 depth_stencil_attachment: None,
-                occlusion_query_set: None,
                 timestamp_writes: None,
+                occlusion_query_set: None,
             });
             rp.set_pipeline(&self.comp_pipe);
             rp.set_bind_group(0, &self.targets.comp_bg, &[]);
             rp.draw(0..3, 0..1);
         }
+    }
+
+    pub fn render_to_view(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        sim: &Simulation,
+        cam: &CameraUniforms,
+        target_view: &wgpu::TextureView,
+        width: u32,
+        height: u32,
+    ) {
+        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("render_frame") });
+        self.encode_render(device, &mut enc, queue, sim, target_view, width, height, cam);
+        queue.submit(Some(enc.finish()));
     }
 
     pub fn render_to_png(
@@ -411,7 +401,7 @@ impl SlideRenderer {
         height: u32,
         path: &str,
     ) -> Result<(), String> {
-        let out_tex = device.create_texture(&wgpu::TextureDescriptor {
+        let tex = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("png_out"),
             size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
             mip_level_count: 1,
@@ -421,54 +411,59 @@ impl SlideRenderer {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
         });
-        let out_view = out_tex.create_view(&Default::default());
+        let view = tex.create_view(&Default::default());
+        self.render_to_view(device, queue, sim, cam, &view, width, height);
 
-        let mut enc = device.create_command_encoder(&Default::default());
-        self.render(device, &mut enc, queue, sim, &out_view, width, height, cam);
-
-        let bpp = 4u32;
-        let unpadded = width * bpp;
+        let bpr_unaligned = width * 4;
         let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
-        let padded = ((unpadded + align - 1) / align) * align;
-
-        let readback = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("png_rb"),
-            size: (padded * height) as u64,
+        let bpr = ((bpr_unaligned + align - 1) / align) * align;
+        let read_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("png_readback"),
+            size: (bpr as u64) * (height as u64),
             usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
             mapped_at_creation: false,
         });
+
+        let mut enc = device.create_command_encoder(&Default::default());
         enc.copy_texture_to_buffer(
-            wgpu::TexelCopyTextureInfo { texture: &out_tex, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
-            wgpu::TexelCopyBufferInfo {
-                buffer: &readback,
-                layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(padded), rows_per_image: Some(height) },
-            },
+            wgpu::TexelCopyTextureInfo { texture: &tex, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+            wgpu::TexelCopyBufferInfo { buffer: &read_buf, layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(bpr), rows_per_image: Some(height) } },
             wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
         );
         queue.submit(Some(enc.finish()));
 
-        let slice = readback.slice(..);
+        let slice = read_buf.slice(..);
         let (tx, rx) = std::sync::mpsc::channel();
         slice.map_async(wgpu::MapMode::Read, move |r| { let _ = tx.send(r); });
         device.poll(wgpu::Maintain::Wait);
         rx.recv().map_err(|e| e.to_string())?.map_err(|e| format!("{e:?}"))?;
 
-        let data = slice.get_mapped_range();
+        let raw = slice.get_mapped_range();
         let mut rgba = vec![0u8; (width * height * 4) as usize];
+        let is_bgra = matches!(self.target_format, wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Bgra8UnormSrgb);
         for y in 0..height as usize {
-            let src = &data[y * padded as usize..y * padded as usize + unpadded as usize];
-            let dst = &mut rgba[y * unpadded as usize..(y + 1) * unpadded as usize];
-            dst.copy_from_slice(src);
-        }
-        drop(data);
-        readback.unmap();
-
-        if let Some(parent) = std::path::Path::new(path).parent() {
-            if !parent.as_os_str().is_empty() {
-                let _ = std::fs::create_dir_all(parent);
+            let src = &raw[y * bpr as usize..y * bpr as usize + (width as usize * 4)];
+            let dst = &mut rgba[y * width as usize * 4..(y + 1) * width as usize * 4];
+            if is_bgra {
+                for px in 0..width as usize {
+                    dst[px * 4] = src[px * 4 + 2];
+                    dst[px * 4 + 1] = src[px * 4 + 1];
+                    dst[px * 4 + 2] = src[px * 4];
+                    dst[px * 4 + 3] = 255;
+                }
+            } else {
+                dst.copy_from_slice(src);
+                for px in 0..width as usize {
+                    dst[px * 4 + 3] = 255;
+                }
             }
         }
-        image::save_buffer(path, &rgba, width, height, image::ColorType::Rgba8).map_err(|e| e.to_string())?;
-        Ok(())
+        drop(raw);
+        read_buf.unmap();
+
+        if let Some(parent) = std::path::Path::new(path).parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        image::save_buffer(path, &rgba, width, height, image::ColorType::Rgba8).map_err(|e| e.to_string())
     }
 }

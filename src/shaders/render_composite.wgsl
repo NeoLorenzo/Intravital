@@ -1,14 +1,17 @@
 // Master Compositor:
-// - Mode 0: High-Performance Still Microscope Slide (Beer-Lambert + Depth-Tested Front DIC + Optical Focus Plane)
-// - Mode 1: Museum-Grade True-Scale 120 mm Anatomical 4-Chamber Human Heart + Great Vessels
-//           with True 3D Layering (Descending Aorta & Pulmonary Trunk behind Heart/Aorta),
-//           Contour-Following Striated Myocardium, Trabeculae Carneae, Translucent Fibrous Valves & Chordae,
-//           24,000 Rich Crimson Flow Streamlines, AND Seamless Zoom Into Real 7.82 um 3D RBCs!
+// - Mode 0: Smooth, High-Performance Still Microscope Slide (10,000 3D RBCs, Beer-Lambert + Front DIC + Focus Z)
+// - Mode 1: Full Closed-Loop Human Circulatory System Driven by REAL GPU 2D Navier-Stokes Fluid Mechanics!
+//           - Sculpted asymmetric 120 mm 4-chamber heart + complete visible systemic & pulmonary vascular loops
+//           - Live pressure-driven flexible curved biological valve leaflets & delicate chordae tendineae
+//           - 3 Visualization modes: Natural Blood (0), Velocity PIV (1), Live Navier-Stokes Pressure Map (2)!
 
 @group(0) @binding(0) var<uniform> cam: CameraUniforms;
 @group(0) @binding(1) var tex_absorb: texture_2d<f32>;
 @group(0) @binding(2) var tex_front: texture_2d<f32>;
 @group(0) @binding(3) var tex_parcels: texture_2d<f32>;
+@group(0) @binding(4) var<storage, read> fluid_vel: array<vec4<f32>>;
+@group(0) @binding(5) var<storage, read> fluid_pres: array<f32>;
+@group(0) @binding(6) var<storage, read> valves: ValveState;
 
 struct VsOut {
     @builtin(position) pos: vec4<f32>,
@@ -33,6 +36,96 @@ fn load_fr(p: vec2<i32>, dims: vec2<i32>) -> vec4<f32> {
 }
 fn load_pr(p: vec2<i32>, dims: vec2<i32>) -> vec4<f32> {
     return textureLoad(tex_parcels, clamp(p, vec2<i32>(0), dims - vec2<i32>(1)), 0);
+}
+
+fn f_idx(x: i32, y: i32, layer: u32) -> u32 {
+    let cx = u32(clamp(x, 0, i32(FLUID_W) - 1));
+    let cy = u32(clamp(y, 0, i32(FLUID_H) - 1));
+    return layer * FLUID_LAYER_STRIDE + cy * FLUID_W + cx;
+}
+
+fn sample_fluid_vel(p_mm: vec2<f32>, layer: u32) -> vec4<f32> {
+    let gx = p_mm.x * (f32(FLUID_W) / HEART_W_MM) - 0.5;
+    let gy = p_mm.y * (f32(FLUID_H) / HEART_H_MM) - 0.5;
+    let x0 = i32(floor(gx));
+    let y0 = i32(floor(gy));
+    let fx = clamp(gx - f32(x0), 0.0, 1.0);
+    let fy = clamp(gy - f32(y0), 0.0, 1.0);
+    let v00 = fluid_vel[f_idx(x0, y0, layer)];
+    let v10 = fluid_vel[f_idx(x0 + 1, y0, layer)];
+    let v01 = fluid_vel[f_idx(x0, y0 + 1, layer)];
+    let v11 = fluid_vel[f_idx(x0 + 1, y0 + 1, layer)];
+    return mix(mix(v00, v10, fx), mix(v01, v11, fx), fy);
+}
+
+fn sample_fluid_pres(p_mm: vec2<f32>, layer: u32) -> f32 {
+    let gx = p_mm.x * (f32(FLUID_W) / HEART_W_MM) - 0.5;
+    let gy = p_mm.y * (f32(FLUID_H) / HEART_H_MM) - 0.5;
+    let x0 = i32(floor(gx));
+    let y0 = i32(floor(gy));
+    let fx = clamp(gx - f32(x0), 0.0, 1.0);
+    let fy = clamp(gy - f32(y0), 0.0, 1.0);
+    let p00 = fluid_pres[f_idx(x0, y0, layer)];
+    let p10 = fluid_pres[f_idx(x0 + 1, y0, layer)];
+    let p01 = fluid_pres[f_idx(x0, y0 + 1, layer)];
+    let p11 = fluid_pres[f_idx(x0 + 1, y0 + 1, layer)];
+    return mix(mix(p00, p10, fx), mix(p01, p11, fx), fy);
+}
+
+// Scientific thermal/hemodynamic colormaps for Velocity PIV & Pressure overlays
+fn colormap_piv(t_in: f32) -> vec3<f32> {
+    let t = clamp(t_in, 0.0, 1.0);
+    let c0 = vec3<f32>(0.18, 0.02, 0.04);
+    let c1 = vec3<f32>(0.58, 0.06, 0.08);
+    let c2 = vec3<f32>(0.92, 0.34, 0.10);
+    let c3 = vec3<f32>(1.00, 0.86, 0.42);
+    if (t < 0.35) { return mix(c0, c1, t / 0.35); }
+    if (t < 0.72) { return mix(c1, c2, (t - 0.35) / 0.37); }
+    return mix(c2, c3, (t - 0.72) / 0.28);
+}
+
+fn colormap_pressure(mmhg: f32) -> vec3<f32> {
+    let t = clamp(mmhg / 125.0, 0.0, 1.0);
+    let c0 = vec3<f32>(0.08, 0.14, 0.34); // low venous (5 mmHg)
+    let c1 = vec3<f32>(0.14, 0.44, 0.56); // pulmonary (~20-35 mmHg)
+    let c2 = vec3<f32>(0.84, 0.42, 0.14); // diastolic aortic (~80 mmHg)
+    let c3 = vec3<f32>(1.00, 0.88, 0.45); // peak systolic LV/Aorta (~120 mmHg)
+    if (t < 0.25) { return mix(c0, c1, t / 0.25); }
+    if (t < 0.68) { return mix(c1, c2, (t - 0.25) / 0.43); }
+    return mix(c2, c3, (t - 0.68) / 0.32);
+}
+
+fn shade_blood_fluid(
+    depth_in: f32,
+    endo_ao: f32,
+    streak_raw: f32,
+    jet_raw: f32,
+    fv: vec4<f32>,
+    pres: f32,
+) -> vec3<f32> {
+    let spd = length(fv.xy);
+    let vort_mag = clamp(abs(fv.z) * 0.012, 0.0, 1.0);
+    let streak = 1.0 - exp(-streak_raw * 1.15);
+    let jet_hi = 1.0 - exp(-jet_raw * 1.40);
+
+    if (cam.fluid_viz_mode == 1u) {
+        // Cardiovascular Velocity / PIV Flow Field overlay
+        var col = colormap_piv(spd / 720.0) * (0.72 + 0.28 * endo_ao);
+        col += vec3<f32>(0.42, 0.36, 0.28) * (streak * 0.45 + jet_hi * 0.35);
+        return col;
+    } else if (cam.fluid_viz_mode == 2u) {
+        // Real-Time Navier-Stokes Pressure Field (mmHg)
+        var col = colormap_pressure(pres) * (0.76 + 0.24 * endo_ao);
+        col += vec3<f32>(0.26, 0.26, 0.28) * (streak * 0.35);
+        return col;
+    }
+
+    // Default (0): Natural Living Crimson Blood with real vorticity sheen & crisp fluid streamlines!
+    var blood = mix(vec3<f32>(0.20, 0.015, 0.025), vec3<f32>(0.44, 0.036, 0.046), depth_in) * (0.64 + 0.36 * endo_ao);
+    blood += vec3<f32>(0.68, 0.09, 0.09) * (streak * 0.66)
+           + vec3<f32>(0.90, 0.24, 0.17) * (jet_hi * 0.44)
+           + vec3<f32>(0.30, 0.05, 0.06) * (vort_mag * 0.24);
+    return blood;
 }
 
 fn shade_cells(px: vec2<i32>, dims: vec2<i32>, bg_col: vec3<f32>) -> vec3<f32> {
@@ -112,7 +205,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 
     if (cam.sim_mode == 0u) {
         // =====================================================================
-        // MODE 0: HIGH-PERFORMANCE STILL MICROSCOPE SLIDE
+        // MODE 0: SMOOTH, HIGH-PERFORMANCE STILL MICROSCOPE SLIDE
         // =====================================================================
         let world_um = cam.cam_um + screen_rel / max(cam.px_per_um, 1e-4);
         var bg_col = vec3<f32>(0.96, 0.945, 0.905) * koehler;
@@ -141,131 +234,102 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         }
     } else {
         // =====================================================================
-        // MODE 1: MUSEUM-GRADE 120 mm ANATOMICAL HUMAN HEART + GREAT VESSELS
+        // MODE 1: CLOSED-LOOP HUMAN CIRCULATORY SYSTEM + REAL 2D NAVIER-STOKES CFD
         // =====================================================================
         let p_mm = cam.heart_cam_mm + screen_rel / max(cam.px_per_mm, 1e-4);
-        let hf = eval_heart_anatomy(p_mm, cam.heart_phase);
-        let pr = load_pr(px, dims); // r = back blood streaks, g = front blood streaks, b = peak systolic jet
-        let is_dark = cam.optics_mode == 2u;
+        let vo = valves.open_frac;
+        let an = eval_anatomy(p_mm, cam.heart_phase, vo);
+        let pr = load_pr(px, dims); // r=Layer 1 overpass, g=Layer 0 main, b=systolic jet
 
-        let d_front = min(hf.sdf_right, hf.sdf_left);
-        let d_back_all = min(hf.sdf_back_pulm, hf.sdf_back_sys);
-        let d_front_solid = min(d_front, hf.sdf_myocard);
+        let d_front = an.sdf_l0;
+        let d_back = an.sdf_l1;
+        let d_front_solid = min(d_front, an.sdf_myocard);
 
-        // Clean surgical/anatomical lab backdrop
-        let bg_stage = select(
-            vec3<f32>(0.078, 0.084, 0.098) * (1.0 - vig_r2 * 0.28),
-            vec3<f32>(0.025, 0.028, 0.036),
-            is_dark
-        );
+        // Clean dark medical-imaging laboratory backdrop
+        let bg_stage = vec3<f32>(0.068, 0.074, 0.088) * (1.0 - vig_r2 * 0.26);
         col = bg_stage;
 
-        // Soft anatomical drop shadow behind heart & great vessels
-        let d_any = min(d_front_solid, d_back_all);
-        col *= (1.0 - smoothstep(13.0, 0.0, max(d_any, 0.0)) * 0.48);
+        // Soft anatomical drop shadow behind heart & closed vascular loop
+        let d_any = min(d_front_solid, d_back);
+        col *= (1.0 - smoothstep(11.0, 0.0, max(d_any, 0.0)) * 0.45);
 
-        // --- LAYER 1 (BACK): DESCENDING THORACIC AORTA, LOWER IVC, PULMONARY TRUNK & L/R PULMONARY ARTERIES ---
-        let back_wall_t = 2.3;
-        if (d_back_all < back_wall_t + 1.0) {
-            let bw_mask = smoothstep(back_wall_t + 0.45, back_wall_t - 0.45, d_back_all);
-            let wall_grad = smoothstep(back_wall_t, 0.0, d_back_all);
-            // Realistic cast shadow from the Ascending Aorta & Heart sitting IN FRONT of these back vessels!
-            let cast_sh = smoothstep(6.5, -1.0, d_front_solid) * 0.56;
-            let back_wall_col = vec3<f32>(0.50, 0.25, 0.27) * (0.68 + 0.32 * wall_grad) * (1.0 - cast_sh);
-            col = mix(col, back_wall_col, bw_mask);
+        // --- LAYER 1 (BACK OVERPASS): PULMONARY TRUNK PASSING BEHIND ASCENDING AORTA! ---
+        let back_wall_t = 2.0;
+        if (d_back < back_wall_t + 0.9) {
+            let bw_m = smoothstep(back_wall_t + 0.4, back_wall_t - 0.4, d_back);
+            let wall_g = smoothstep(back_wall_t, 0.0, d_back);
+            // Cast shadow from the Ascending Aorta sitting cleanly IN FRONT of this overpass!
+            let cast_sh = smoothstep(6.0, -1.0, d_front_solid) * 0.54;
+            let bw_col = vec3<f32>(0.48, 0.25, 0.28) * (0.68 + 0.32 * wall_g) * (1.0 - cast_sh);
+            col = mix(col, bw_col, bw_m);
 
-            if (d_back_all < 0.45) {
-                let lum_m = smoothstep(0.4, -0.4, d_back_all);
-                let depth_in = clamp(-d_back_all / 8.0, 0.0, 1.0);
-                var blood_b = mix(vec3<f32>(0.22, 0.020, 0.032), vec3<f32>(0.42, 0.042, 0.054), depth_in);
-                let b_str = 1.0 - exp(-pr.r * 1.15);
-                blood_b += vec3<f32>(0.68, 0.11, 0.12) * (b_str * 0.58);
-                blood_b *= (1.0 - cast_sh * 0.85);
+            if (d_back < 0.4) {
+                let lum_m = smoothstep(0.4, -0.4, d_back);
+                let depth_in = clamp(-d_back / 7.5, 0.0, 1.0);
+                let fv1 = sample_fluid_vel(p_mm, 1u);
+                let fp1 = sample_fluid_pres(p_mm, 1u);
+                var blood_b = shade_blood_fluid(depth_in, smoothstep(0.0, 2.2, -d_back), pr.r, pr.r * 0.5, fv1, fp1);
+                blood_b *= (1.0 - cast_sh * 0.80);
                 col = mix(col, blood_b, lum_m);
             }
         }
 
-        // --- LAYER 2 (FRONT): GREAT VESSEL WALLS (Thick Muscular Aortic Arch 2.7mm, Thinner SVC/Pulm Veins 2.1mm) ---
-        let front_wall_t = mix(2.1, 2.7, hf.is_artery_mask);
-        // Suppress circular cap seam where Aortic Arch joins Descending Thoracic Aorta at (188, 56)!
-        let ao_join_zone = smoothstep(174.0, 179.0, p_mm.x) * smoothstep(50.0, 56.0, p_mm.y) * smoothstep(73.0, 67.0, p_mm.y);
-        let d_front_wall = mix(d_front, min(d_front, hf.sdf_back_sys), ao_join_zone);
-        if (d_front_wall < front_wall_t + 0.8 && d_front < front_wall_t + 0.8) {
-            let fw_m = smoothstep(front_wall_t + 0.45, front_wall_t - 0.45, d_front_wall) * smoothstep(0.5, -0.5, d_front_wall - front_wall_t);
-            let wall_sh = 0.68 + 0.32 * smoothstep(front_wall_t, 0.0, d_front_wall);
-            let art_tint = mix(vec3<f32>(0.56, 0.32, 0.36), vec3<f32>(0.72, 0.38, 0.38), hf.is_artery_mask);
-            let outer_rim = exp(-pow((d_front_wall - front_wall_t) / 0.50, 2.0)) * 0.24;
-            let inner_hl = exp(-pow(abs(d_front_wall) / 0.70, 2.0)) * 0.16;
-            // Don't paint a front wall over the open lumen where the arch turns smoothly into Descending Aorta!
-            let open_join = smoothstep(-0.4, 0.6, d_front_wall);
-            col = mix(col, art_tint * wall_sh * (1.0 - outer_rim) + vec3<f32>(0.22, 0.12, 0.12) * inner_hl, fw_m * open_join);
+        // --- LAYER 2 (FRONT): MUSCULAR ARTERIAL & THINNER VENOUS VESSEL WALLS ---
+        let wall_t = mix(1.85, 2.50, an.is_artery);
+        // Seamless blend at Portal B where Back Pulmonary Overpass emerges into Layer 0 Pulmonary Artery (ZERO cap seam!)
+        let pb_zone = smoothstep(PORTAL_RAD + 3.5, PORTAL_RAD - 1.0, length(p_mm - PORTAL_B));
+        let d_front_w = mix(d_front, min(d_front, d_back), pb_zone);
+        if (d_front_w < wall_t + 0.7 && d_front < wall_t + 0.7) {
+            let fw_m = smoothstep(wall_t + 0.4, wall_t - 0.4, d_front_w);
+            let wall_sh = 0.66 + 0.34 * smoothstep(wall_t, 0.0, d_front_w);
+            let wall_tint = mix(vec3<f32>(0.50, 0.29, 0.34), vec3<f32>(0.68, 0.35, 0.36), an.is_artery);
+            let outer_rim = exp(-pow((d_front_w - wall_t) / 0.45, 2.0)) * 0.25;
+            let inner_hl = exp(-pow(abs(d_front_w) / 0.65, 2.0)) * 0.16;
+            let open_pb = smoothstep(-0.3, 0.7, d_front_w);
+            col = mix(col, wall_tint * wall_sh * (1.0 - outer_rim) + vec3<f32>(0.20, 0.11, 0.11) * inner_hl, fw_m * open_pb);
         }
 
-        // --- LAYER 3: CONTOUR-FOLLOWING STRIATED MYOCARDIUM (11 mm LV, 9.5 mm Septum, 4.5 mm RV + Papillary Muscles!) ---
-        if (hf.sdf_myocard < 0.7) {
-            let myo_m = smoothstep(0.45, -0.45, hf.sdf_myocard);
-            // Helical contour-following myocardial muscle fibers (ZERO fingerprint bullseye!)
-            let tilt_x = p_mm.x * 0.90 + p_mm.y * 0.42;
-            let tilt_y = p_mm.y * 0.90 - p_mm.x * 0.42;
-            let fib1 = 0.5 + 0.5 * sin(hf.sdf_myocard * 2.1 + sin(tilt_y * 0.14) * 2.2);
-            let fib2 = 0.5 + 0.5 * sin(tilt_x * 0.75 + sin(tilt_y * 0.25) * 1.8);
+        // --- LAYER 3: SCULPTED STRIATED MYOCARDIUM (10.5 mm LV, 9 mm Curved Septum, 4.5 mm RV!) ---
+        if (an.sdf_myocard < 0.7) {
+            let myo_m = smoothstep(0.45, -0.45, an.sdf_myocard);
+            let tilt_x = p_mm.x * 0.91 + p_mm.y * 0.40;
+            let tilt_y = p_mm.y * 0.91 - p_mm.x * 0.40;
+            let fib1 = 0.5 + 0.5 * sin(an.sdf_myocard * 2.0 + sin(tilt_y * 0.15) * 2.0);
+            let fib2 = 0.5 + 0.5 * sin(tilt_x * 0.72 + sin(tilt_y * 0.26) * 1.6);
 
-            let wall_depth = clamp(-hf.sdf_myocard / 5.5, 0.0, 1.0);
-            // Crisp pale-rose endocardium lining inside every chamber + subtle epicardial sheen outside!
-            let endo_rim = exp(-pow(abs(d_front) / 0.85, 2.0)) * 0.34;
-            let epi_rim = exp(-pow(abs(hf.sdf_myocard) / 0.75, 2.0)) * 0.18;
+            let wall_depth = clamp(-an.sdf_myocard / 5.5, 0.0, 1.0);
+            let endo_rim = exp(-pow(abs(d_front) / 0.80, 2.0)) * 0.32;
+            let epi_rim = exp(-pow(abs(an.sdf_myocard) / 0.70, 2.0)) * 0.18;
 
-            let myo_base = mix(vec3<f32>(0.42, 0.13, 0.15), vec3<f32>(0.64, 0.23, 0.25), wall_depth);
-            let myo_col = myo_base * (0.84 + 0.12 * fib1 + 0.06 * fib2)
-                        + vec3<f32>(0.30, 0.17, 0.16) * endo_rim
+            let myo_base = mix(vec3<f32>(0.40, 0.12, 0.14), vec3<f32>(0.62, 0.22, 0.24), wall_depth);
+            let myo_col = myo_base * (0.85 + 0.11 * fib1 + 0.05 * fib2)
+                        + vec3<f32>(0.28, 0.16, 0.15) * endo_rim
                         - vec3<f32>(0.10, 0.04, 0.04) * epi_rim;
             col = mix(col, myo_col, myo_m);
         }
 
-        // --- LAYER 4: FRONT BLOOD CAVITIES (4 Chambers + Aortic Arch + 24,000 Rich Volumetric Crimson Streamlines!) ---
-        var in_blood_mask = 0.0;
+        // --- LAYER 4: FRONT BLOOD CAVITIES & ENTIRE CLOSED VASCULAR LOOP (REAL NAVIER-STOKES FLOW!) ---
         if (d_front < 0.45) {
-            in_blood_mask = smoothstep(0.4, -0.4, d_front);
-            let depth_in = clamp(-d_front / 10.0, 0.0, 1.0);
-            let endo_ao = smoothstep(0.0, 3.0, -d_front);
-            var blood_f = mix(vec3<f32>(0.24, 0.018, 0.028), vec3<f32>(0.48, 0.042, 0.052), depth_in) * (0.64 + 0.36 * endo_ao);
-
-            // Soft, natural crimson-scarlet hemodynamic streaks (NO neon-orange clipping!)
-            let streak = 1.0 - exp(-pr.g * 1.10);
-            let jet_hi = 1.0 - exp(-pr.b * 1.35);
-            blood_f += vec3<f32>(0.72, 0.10, 0.10) * (streak * 0.62)
-                     + vec3<f32>(0.94, 0.28, 0.20) * (jet_hi * 0.42);
-            col = mix(col, blood_f, in_blood_mask);
-        } else if (d_back_all < 0.0) {
-            in_blood_mask = smoothstep(0.4, -0.4, d_back_all);
+            let lum_m = smoothstep(0.4, -0.4, d_front);
+            let depth_in = clamp(-d_front / 10.5, 0.0, 1.0);
+            let endo_ao = smoothstep(0.0, 2.8, -d_front);
+            let fv0 = sample_fluid_vel(p_mm, 0u);
+            let fp0 = sample_fluid_pres(p_mm, 0u);
+            let blood_f = shade_blood_fluid(depth_in, endo_ao, pr.g, pr.b, fv0, fp0);
+            col = mix(col, blood_f, lum_m);
         }
 
-        // --- LAYER 5: DELICATE FAN-LIKE CHORDAE TENDINEAE & TRANSLUCENT FIBROUS VALVE CUSPS! ---
-        if (hf.sdf_chordae < 0.55) {
-            let ch_m = smoothstep(0.38, -0.22, hf.sdf_chordae) * 0.62;
-            col = mix(col, vec3<f32>(0.88, 0.78, 0.74), ch_m);
+        // --- LAYER 5: SUBTLE TRANSLUCENT CHORDAE TENDINEAE & FLEXIBLE CURVED BIOLOGICAL VALVE LEAFLETS! ---
+        if (an.sdf_chordae < 0.40) {
+            let ch_m = smoothstep(0.28, -0.14, an.sdf_chordae) * 0.36;
+            col = mix(col, vec3<f32>(0.78, 0.62, 0.58), ch_m);
         }
-        if (hf.sdf_valves < 0.75) {
-            let v_m = smoothstep(0.42, -0.28, hf.sdf_valves);
-            let v_core = smoothstep(0.35, -0.55, hf.sdf_valves);
-            // Warm translucent ivory-rose fibrous leaflet with subtle edge shadow (never flat plastic!)
-            let valve_col = mix(vec3<f32>(0.62, 0.44, 0.42), vec3<f32>(0.91, 0.83, 0.78), v_core);
-            col = mix(col, valve_col, v_m * 0.92);
-        }
-
-        // --- LAYER 6: CLEAN ANATOMICAL CUT-VESSEL OPENINGS (soft fade into surgical backdrop, ZERO sealed sausage caps!) ---
-        let open_fade_top = smoothstep(11.0, 22.0, p_mm.y);
-        let open_fade_bot = smoothstep(185.0, 172.0, p_mm.y);
-        let open_fade_l = smoothstep(69.0, 81.0, p_mm.x);
-        let open_fade_r = smoothstep(208.0, 196.0, p_mm.x);
-        let cut_mask = open_fade_top * open_fade_bot * open_fade_l * open_fade_r;
-        col = mix(bg_stage, col, cut_mask);
-
-        // --- LAYER 7: SEAMLESS ZOOM STRAIGHT INTO REAL TRUE-SCALE 7.82 um 3D RBCs! ---
-        if (cam.cell_blend > 0.005 && in_blood_mask > 0.02) {
-            let plasma_bg = select(vec3<f32>(0.955, 0.935, 0.895) * koehler, vec3<f32>(0.018, 0.020, 0.028), is_dark);
-            let cell_col = shade_cells(px, dims, plasma_bg);
-            col = mix(col, cell_col, cam.cell_blend * in_blood_mask);
+        if (an.sdf_valves < 0.60) {
+            let v_m = smoothstep(0.36, -0.20, an.sdf_valves);
+            let v_core = smoothstep(0.30, -0.38, an.sdf_valves);
+            // Organic translucent rose-ivory endocardial valve membranes (blends naturally with heart tissue!)
+            let valve_col = mix(vec3<f32>(0.48, 0.20, 0.22), vec3<f32>(0.82, 0.66, 0.62), v_core);
+            col = mix(col, valve_col, v_m * 0.84);
         }
     }
 

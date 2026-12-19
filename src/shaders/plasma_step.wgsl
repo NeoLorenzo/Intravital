@@ -16,8 +16,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let br_xy = vec2<f32>(rand_signed(seed), rand_signed(seed ^ 0x9E3779B9u));
     let br_z = rand_signed(seed ^ 0x85EBCA6Bu);
 
-    let br_amp = select(34.0, 16.0, p.kind == 1u) * params.brownian_temp;
-    var vel = p.vel + (-p.vel * 7.5 + br_xy * br_amp) * params.dt;
+    let br_amp = select(14.0, 7.5, p.kind == 1u) * params.brownian_temp;
+    var vel = p.vel * exp(-10.0 * params.dt) + br_xy * (br_amp * params.dt);
 
     let gx0 = clamp(i32(floor((p.pos.x / params.world_w) * f32(GRID_W))), 0, i32(GRID_W) - 1);
     let gy0 = clamp(i32(floor((p.pos.y / params.world_h) * f32(GRID_H))), 0, i32(GRID_H) - 1);
@@ -40,7 +40,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 if (d2 < min_r * min_r && d2 > 1e-5) {
                     let d = sqrt(d2);
                     let push = (min_r - d) / min_r;
-                    vel += (diff.xy / d) * (push * 20.0) + c.vel_o2.xy * 0.18;
+                    vel += (diff.xy / d) * (push * 85.0 * params.dt);
                 }
             }
         }
