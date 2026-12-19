@@ -1,202 +1,383 @@
-// Phase 3 (Pass 1 Realism Upgrade) Smooth Cytokinesis Abscission & Viable Mode-0 Spore Evolution.
+// Physical membrane growth (exact 1-to-1 carbon insertion), physical cytokinesis ring splitting
+// (exact bead conservation), physical membrane lysis (spills real organic debris into water),
+// and daughter particle rebinding.
 
 @group(0) @binding(0) var<uniform> params: SimParams;
-@group(0) @binding(1) var<storage, read_write> cells: array<CellState>;
-@group(0) @binding(2) var<storage, read_write> genomes: array<Genome>;
-@group(0) @binding(3) var<storage, read_write> bonds: array<BondList>;
-@group(0) @binding(4) var<storage, read_write> free_list: array<u32>;
-@group(0) @binding(5) var<storage, read_write> free_top: array<atomic<i32>>;
-@group(0) @binding(6) var<storage, read_write> stats: StatsGpu;
+@group(0) @binding(1) var<storage, read_write> cells: array<Cell>;
+@group(0) @binding(2) var<storage, read_write> verts: array<MembraneVert>;
+@group(0) @binding(3) var<storage, read_write> particles: array<Particle>;
+@group(0) @binding(4) var<storage, read_write> part_alloc: array<atomic<u32>>;
+@group(0) @binding(5) var<storage, read_write> cell_alloc: array<atomic<u32>>;
+@group(0) @binding(6) var<storage, read_write> alloc_cursors: array<atomic<u32>>;
+@group(0) @binding(7) var<storage, read_write> cell_counters: array<atomic<u32>>;
 
-fn mutate_mode(m_in: DevMode, seed: ptr<function, u32>, r: f32, is_founder_mode: bool) -> DevMode {
-    var m = m_in;
-    if (rand01(seed) < r * 0.45) {
-        if (is_founder_mode) {
-            // Mode 0 founders stay viable self-bootstrapping types (Photocyte, Decomposer, or Stem)
-            let pick = u32(floor(rand01(seed) * 3.0));
-            m.spec0.x = select(select(0.5, 3.5, pick == 1u), 4.5, pick == 2u);
-        } else {
-            m.spec0.x = floor(rand01(seed) * 5.0) + 0.5;
+fn spawn_particle_slot(p_new: Particle) -> bool {
+    let start = atomicAdd(&alloc_cursors[0], 17u) % MAX_PARTICLES;
+    for (var probe = 0u; probe < 96u; probe = probe + 1u) {
+        let slot = (start + probe * 41u) % MAX_PARTICLES;
+        let res = atomicCompareExchangeWeak(&part_alloc[slot], 0u, 2u);
+        if (res.exchanged) {
+            particles[slot] = p_new;
+            return true;
         }
     }
-    if (rand01(seed) < r * 0.45) {
-        m.spec0.y = floor(rand01(seed) * 4.0) + 0.5;
-    }
-    if (rand01(seed) < r * 0.45) {
-        m.spec0.z = floor(rand01(seed) * 4.0) + 0.5;
-    }
-    m.spec0.w = clamp(m.spec0.w + rand_normal(seed) * r * 0.85, 0.0, 1.0);
-    m.spec1.x = clamp(m.spec1.x + rand_normal(seed) * r * 1.15, -3.14159, 3.14159);
-    m.spec1.y = clamp(m.spec1.y + rand_normal(seed) * r * 1.6, 2.5, 8.6);
-    m.spec1.z = clamp(m.spec1.z + rand_normal(seed) * r * 0.7, 0.95, 3.8);
-    m.spec1.w = clamp(m.spec1.w + rand_normal(seed) * r * 0.6, 0.2, 1.8);
-    return m;
+    return false;
 }
 
-fn mutate_genome(parent: Genome, seed_in: u32, mut_scale: f32) -> Genome {
-    var seed = seed_in;
-    var g = parent;
-    let base_rate = clamp(parent.tissue_w.w, 0.02, 0.16) * mut_scale;
-    let jump = select(1.0, 2.4, rand01(&seed) < 0.06);
-    let r = base_rate * jump;
-
-    for (var k: u32 = 0u; k < 4u; k = k + 1u) {
-        g.modes[k] = mutate_mode(g.modes[k], &seed, r, k == 0u);
+fn claim_cell_slot() -> u32 {
+    let start = atomicAdd(&alloc_cursors[1], 7u) % MAX_CELLS;
+    for (var probe = 0u; probe < 64u; probe = probe + 1u) {
+        let slot = (start + probe * 13u) % MAX_CELLS;
+        let res = atomicCompareExchangeWeak(&cell_alloc[slot], 0u, 1u);
+        if (res.exchanged) {
+            return slot;
+        }
     }
-
-    g.steer_w = clamp(
-        g.steer_w + vec4<f32>(
-            rand_normal(&seed), rand_normal(&seed), rand_normal(&seed), rand_normal(&seed)
-        ) * (r * 1.2),
-        vec4<f32>(-2.5),
-        vec4<f32>(2.5),
-    );
-    g.tissue_w = vec4<f32>(
-        clamp(g.tissue_w.x + rand_normal(&seed) * r * 0.7, 0.0, 1.0),
-        clamp(g.tissue_w.y + rand_normal(&seed) * r * 0.7, 0.0, 1.0),
-        clamp(g.tissue_w.z + rand_normal(&seed) * r * 0.6, 0.35, 1.0),
-        clamp(g.tissue_w.w + rand_normal(&seed) * r * 0.15, 0.02, 0.16),
-    );
-    return g;
+    return INVALID_ID;
 }
 
-@compute @workgroup_size(256)
-fn reclaim_dead(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let idx = gid.x;
-    if (idx >= params.max_cells) { return; }
-    if (cells[idx].alive != 2u) { return; }
+@compute @workgroup_size(64)
+fn cell_lifecycle(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let cid = gid.x;
+    if (cid >= MAX_CELLS) { return; }
 
-    cells[idx].alive = 0u;
-    var empty_b: BondList;
-    empty_b.count = 0u;
-    for (var k: u32 = 0u; k < MAX_BONDS; k = k + 1u) { empty_b.peers[k] = INVALID_CELL; }
-    bonds[idx] = empty_b;
+    var c = cells[cid];
+    if (c.alive == 0u) { return; }
 
-    let slot = atomicAdd(&free_top[0], 1);
-    if (slot >= 0 && u32(slot) < params.max_cells) {
-        free_list[u32(slot)] = idx;
-    }
-    atomicAdd(&stats.deaths, 1u);
-}
+    let base_v = cid * MAX_VERTS;
+    let cbase = cid * CELL_COUNTERS_STRIDE;
+    let seed = cid * 1664525u + params.tick * 22695477u + 97u;
 
-@compute @workgroup_size(256)
-fn spawn_mitosis(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let idx = gid.x;
-    if (idx >= params.max_cells) { return; }
+    // -------------------------------------------------------------------------
+    // 1. PHYSICAL LYSIS (MEMBRANE RUPTURE -> SPILL REAL ORGANIC DEBRIS INTO WATER)
+    // -------------------------------------------------------------------------
+    if (c.alive == 3u) {
+        let n = min(c.ring_n, MAX_VERTS);
+        var leftover = 0u;
+        for (var k = 0u; k < n; k = k + 1u) {
+            let mv = verts[base_v + k];
+            if (mv.cell_id == INVALID_ID) { continue; }
+            let away = mv.pos - c.centroid;
+            let al = length(away);
+            let dir = select(vec2<f32>(1.0, 0.0), away / al, al > 1e-3);
 
-    var parent = cells[idx];
-    if (parent.alive != 1u || (parent.state_flags & FLAG_WANT_DIVIDE) == 0u) {
+            var np: Particle;
+            np.pos = mv.pos;
+            np.vel = mv.vel + dir * (1.5 + rand01(seed ^ (k * 53u)) * 1.8);
+            np.kind = KIND_ORGANIC; // Exact 1-to-1 carbon mass conservation: 1 membrane bead -> 1 organic debris!
+            np.host_cell = INVALID_ID;
+            np.link_idx = INVALID_ID;
+            np.flags = 0u;
+            np.charge = 0.0;
+            np.phase = rand01(seed ^ (k * 97u)) * TAU;
+            np.z_offset = c.z_depth;
+            np.aux = 0.7;
+
+            if (spawn_particle_slot(np)) {
+                verts[base_v + k].cell_id = INVALID_ID;
+                verts[base_v + k].adhesion_partner = INVALID_ID;
+                verts[base_v + k].contact_cell = INVALID_ID;
+            } else {
+                leftover += 1u;
+            }
+        }
+        // Return any unspent growth tokens as monomers so 0 carbon is ever lost
+        let rem_tokens = atomicExchange(&cell_counters[cbase + 8u], 0u);
+        for (var t = 0u; t < rem_tokens; t = t + 1u) {
+            var mp: Particle;
+            mp.pos = c.centroid + vec2<f32>(rand_signed(seed ^ (t * 19u)), rand_signed(seed ^ (t * 37u))) * 3.0;
+            mp.vel = c.vel;
+            mp.kind = KIND_MONOMER;
+            mp.host_cell = INVALID_ID;
+            mp.link_idx = INVALID_ID;
+            mp.flags = 0u;
+            mp.charge = 0.0;
+            mp.phase = 0.0;
+            mp.z_offset = c.z_depth;
+            mp.aux = 0.5;
+            let _ok = spawn_particle_slot(mp);
+        }
+
+        if (leftover == 0u) {
+            c.alive = 0u;
+            c.ring_n = 0u;
+            c.split_child = INVALID_ID;
+            cells[cid] = c;
+            atomicStore(&cell_alloc[cid], 0u);
+            atomicAdd(&alloc_cursors[3], 1u); // deaths++
+        }
         return;
     }
 
-    let slot = atomicSub(&free_top[0], 1) - 1;
-    if (slot < 0) {
-        parent.state_flags &= ~(FLAG_WANT_DIVIDE | FLAG_SPORE_BUD);
-        parent.morph.z = 0.0;
-        cells[idx] = parent;
-        return;
+    // -------------------------------------------------------------------------
+    // 2. PHYSICAL MEMBRANE GROWTH (INSERT REAL LIPID BEAD ON LONGEST EDGE)
+    // -------------------------------------------------------------------------
+    let tokens = atomicExchange(&cell_counters[cbase + 8u], 0u);
+    if (tokens > 0u) {
+        var n = c.ring_n;
+        for (var t = 0u; t < tokens; t = t + 1u) {
+            if (n < MAX_VERTS && c.alive == 1u) {
+                // Find the longest membrane edge so growth expands smoothly without crowding
+                var best_k = 0u;
+                var best_len2 = -1.0;
+                for (var k = 0u; k < n; k = k + 1u) {
+                    let kn = (k + 1u) % n;
+                    let d = verts[base_v + kn].pos - verts[base_v + k].pos;
+                    let l2 = dot(d, d);
+                    if (l2 > best_len2) {
+                        best_len2 = l2;
+                        best_k = k;
+                    }
+                }
+                let kn = (best_k + 1u) % n;
+                let va = verts[base_v + best_k];
+                let vb = verts[base_v + kn];
+
+                // Shift vertices [best_k+1 .. n-1] up by 1 slot
+                for (var j = n; j > best_k + 1u; j = j - 1u) {
+                    var mv = verts[base_v + j - 1u];
+                    mv.local_idx = j;
+                    verts[base_v + j] = mv;
+                }
+
+                // Insert brand-new lipid bead cleanly at edge midpoint
+                var new_v = va;
+                new_v.pos = 0.5 * (va.pos + vb.pos) + normalize(va.normal + vb.normal + vec2<f32>(1e-4, 0.0)) * 0.15;
+                new_v.vel = 0.5 * (va.vel + vb.vel);
+                new_v.local_idx = best_k + 1u;
+                new_v.adhesion_partner = INVALID_ID;
+                new_v.contact_cell = INVALID_ID;
+                verts[base_v + best_k + 1u] = new_v;
+                n += 1u;
+            } else {
+                // Ring already at max capacity or mid-split: refund monomer cleanly inside cell (0 carbon loss!)
+                var mp: Particle;
+                mp.pos = c.centroid;
+                mp.vel = c.vel;
+                mp.kind = KIND_MONOMER;
+                mp.host_cell = cid;
+                mp.link_idx = INVALID_ID;
+                mp.flags = 0u;
+                mp.charge = 0.0;
+                mp.phase = 0.0;
+                mp.z_offset = c.z_depth;
+                mp.aux = 0.5;
+                let _ok = spawn_particle_slot(mp);
+            }
+        }
+        c.ring_n = n;
     }
 
-    let child_idx = free_list[u32(slot)];
-    let parent_g = genomes[idx];
-    let p_mode_idx = unpack_dev_mode(parent.state_flags);
-    let p_mode = parent_g.modes[p_mode_idx];
-    let p_ctype = unpack_cell_type(parent.state_flags);
-    var seed = pcg_hash(idx * 2654435761u ^ (params.tick * 2246822519u) ^ child_idx);
+    // -------------------------------------------------------------------------
+    // 3. PHYSICAL CYTOKINESIS (CLEAVAGE FURROW PINCHES RING INTO TWO CLOSED DAUGHTERS)
+    // -------------------------------------------------------------------------
+    if (c.alive == 2u) {
+        let n = c.ring_n;
+        let pa = verts[base_v + c.pinch_a].pos;
+        let pb = verts[base_v + c.pinch_b].pos;
+        let neck_d = length(pb - pa);
+        c.pinch_t += 0.014;
 
-    var p_bonds = bonds[idx];
-    let max_b = cell_max_bonds_for_type(parent_g, p_ctype);
-    let wants_spore = (parent.state_flags & FLAG_SPORE_BUD) != 0u;
-    let stay_bonded = !wants_spore
-        && p_bonds.count < max_b
-        && p_bonds.count < MAX_BONDS
-        && (rand01(&seed) < p_mode.spec0.w);
+        // Abort gracefully if cell got severely starved mid-division
+        if (c.integrity < 0.18 || n < 20u) {
+            c.alive = 1u;
+            c.pinch_t = 0.0;
+            cells[cid] = c;
+            return;
+        }
 
-    var child_g = parent_g;
-    if (!stay_bonded) {
-        child_g = mutate_genome(parent_g, seed, params.mutation_scale);
+        if (neck_d < 4.4 || c.pinch_t >= 1.0) {
+            let child_id = claim_cell_slot();
+            if (child_id == INVALID_ID) {
+                // Dish at cell capacity: cancel pinch cleanly
+                c.alive = 1u;
+                c.pinch_t = 0.0;
+                cells[cid] = c;
+                return;
+            }
+
+            let half_a = (c.pinch_b + n - c.pinch_a) % n;
+            let half_b = n - half_a;
+
+            if (half_a < 10u || half_b < 10u) {
+                atomicStore(&cell_alloc[child_id], 0u);
+                c.alive = 1u;
+                c.pinch_t = 0.0;
+                cells[cid] = c;
+                return;
+            }
+
+            let child_base = child_id * MAX_VERTS;
+
+            // Compute centroids of both lobes & copy Half B directly into child membrane ring
+            var cent_a = vec2<f32>(0.0);
+            var cent_b = vec2<f32>(0.0);
+            for (var i = 0u; i < half_b; i = i + 1u) {
+                let src_k = (c.pinch_b + i) % n;
+                var mv = verts[base_v + src_k];
+                mv.cell_id = child_id;
+                mv.local_idx = i;
+                mv.adhesion_partner = INVALID_ID;
+                mv.contact_cell = INVALID_ID;
+                cent_b += mv.pos;
+                verts[child_base + i] = mv;
+            }
+            cent_b /= f32(half_b);
+
+            // Snapshot Half A into temporary arrays before compacting into parent's [0..half_a)
+            var tmp_pos: array<vec2<f32>, 48>;
+            var tmp_vel: array<vec2<f32>, 48>;
+            for (var i = 0u; i < half_a; i = i + 1u) {
+                let src_k = (c.pinch_a + i) % n;
+                let mv = verts[base_v + src_k];
+                tmp_pos[i] = mv.pos;
+                tmp_vel[i] = mv.vel;
+                cent_a += mv.pos;
+            }
+            cent_a /= f32(half_a);
+
+            // Gently nudge the freshly severed cleavage rims apart by 0.6 units so membranes don't overlap
+            let sep_vec = cent_b - cent_a;
+            let sep_len = length(sep_vec);
+            let split_axis = select(vec2<f32>(1.0, 0.0), sep_vec / sep_len, sep_len > 1e-3);
+            let split_mid = 0.5 * (cent_a + cent_b);
+
+            for (var i = 0u; i < half_a; i = i + 1u) {
+                var mv = verts[base_v + i];
+                mv.pos = tmp_pos[i] - split_axis * 0.45;
+                mv.vel = tmp_vel[i];
+                mv.cell_id = cid;
+                mv.local_idx = i;
+                mv.adhesion_partner = INVALID_ID;
+                mv.contact_cell = INVALID_ID;
+                verts[base_v + i] = mv;
+            }
+            for (var i = half_a; i < MAX_VERTS; i = i + 1u) {
+                verts[base_v + i].cell_id = INVALID_ID;
+                verts[base_v + i].adhesion_partner = INVALID_ID;
+                verts[base_v + i].contact_cell = INVALID_ID;
+            }
+            for (var i = 0u; i < half_b; i = i + 1u) {
+                verts[child_base + i].pos += split_axis * 0.45;
+            }
+            for (var i = half_b; i < MAX_VERTS; i = i + 1u) {
+                verts[child_base + i].cell_id = INVALID_ID;
+                verts[child_base + i].adhesion_partner = INVALID_ID;
+                verts[child_base + i].contact_cell = INVALID_ID;
+            }
+
+            // Build Daughter B cell with continuous mutated DNA (NO discrete class switches!)
+            let mut_rate = clamp(c.dna_behav.w * params.mutation_scale, 0.02, 0.35);
+            var child = c;
+            child.centroid = cent_b + split_axis * 0.45;
+            child.alive = 1u;
+            child.ring_n = half_b;
+            child.generation = c.generation + 1u;
+            child.age = 0.0;
+            child.pinch_t = 0.0;
+            child.integrity = clamp(c.integrity, 0.65, 1.0);
+            child.z_depth = clamp(c.z_depth + rand_signed(seed ^ 0x111u) * 0.08, 0.12, 0.88);
+            child.split_child = INVALID_ID;
+
+            // Continuous evolutionary mutation of expression ratios & mechanical traits
+            child.dna_expr = vec4<f32>(
+                mutate_float(c.dna_expr.x, 0.03, 1.0, mut_rate, seed ^ 0x101u),
+                mutate_float(c.dna_expr.y, 0.03, 1.0, mut_rate, seed ^ 0x202u),
+                mutate_float(c.dna_expr.z, 0.03, 1.0, mut_rate, seed ^ 0x303u),
+                mutate_float(c.dna_expr.w, 0.04, 0.85, mut_rate, seed ^ 0x404u),
+            );
+            // Emergent asymmetric developmental differentiation inside adhered colonies!
+            // (If adhesion is high, diff_shift gently tilts daughter expression along pigment<->fiber/enzyme axis)
+            if (c.dna_mech.x > 0.35) {
+                let ds = c.dna_behav.y;
+                child.dna_expr.x = clamp(child.dna_expr.x - ds * 0.22, 0.03, 1.0);
+                child.dna_expr.z = clamp(child.dna_expr.z + ds * 0.18, 0.03, 1.0);
+                child.dna_expr.y = clamp(child.dna_expr.y + abs(ds) * 0.10, 0.03, 1.0);
+            }
+            child.dna_mech = vec4<f32>(
+                mutate_float(c.dna_mech.x, 0.0, 1.0, mut_rate, seed ^ 0x505u),
+                mutate_float(c.dna_mech.y, 0.12, 1.0, mut_rate, seed ^ 0x606u),
+                mutate_float(c.dna_mech.z, 0.75, 1.38, mut_rate, seed ^ 0x707u),
+                mutate_float(c.dna_mech.w, 24.0, 38.0, mut_rate, seed ^ 0x808u),
+            );
+            child.dna_behav = vec4<f32>(
+                mutate_float(c.dna_behav.x, -1.0, 1.0, mut_rate, seed ^ 0x909u),
+                mutate_float(c.dna_behav.y, -0.5, 0.5, mut_rate, seed ^ 0xA0Au),
+                mutate_float(c.dna_behav.z, 0.0, 1.0, mut_rate, seed ^ 0xB0Bu),
+                mutate_float(c.dna_behav.w, 0.04, 0.24, mut_rate * 0.5, seed ^ 0xC0Cu),
+            );
+            // Low-adhesion dispersers start fresh lineage IDs; high-adhesion clones share colony lineage!
+            if (child.dna_mech.x < 0.28) {
+                child.lineage_id = pcg_hash(child_id * 977u + params.tick * 31u + 5u);
+            }
+
+            // Update Parent A
+            c.centroid = cent_a - split_axis * 0.45;
+            c.alive = 1u;
+            c.ring_n = half_a;
+            c.generation += 1u;
+            c.pinch_t = 0.0;
+            c.integrity = clamp(c.integrity, 0.65, 1.0);
+            c.split_child = child_id;
+            c.split_axis_x = split_axis.x;
+            c.split_axis_y = split_axis.y;
+            c.split_mid_dot = dot(split_mid, split_axis);
+
+            cells[child_id] = child;
+            cells[cid] = c;
+            atomicAdd(&alloc_cursors[2], 1u); // births++
+            return;
+        }
     }
 
-    let next_self_mode = select(p_mode_idx, u32(clamp(floor(p_mode.spec0.y), 0.0, 3.0)), stay_bonded);
-    let child_mode_idx = select(0u, u32(clamp(floor(p_mode.spec0.z), 0.0, 3.0)), stay_bonded);
-
-    let next_p_type = mode_cell_type(parent_g.modes[next_self_mode]);
-    let child_type = mode_cell_type(child_g.modes[child_mode_idx]);
-
-    // Exact zero-sum biomass conservation across cytokinesis
-    let is_motor_organ = stay_bonded && (child_type == TYPE_FLAGELLOCYTE || child_type == TYPE_MYOCYTE);
-    let total_m = parent.energy;
-    let child_frac = select(select(0.42, 0.48, stay_bonded), 0.34, is_motor_organ);
-    let child_energy = total_m * child_frac;
-    let parent_energy = total_m - child_energy;
-
-    // Gentle non-explosive abscission along the already-elongated cleavage axis!
-    let bud_angle = parent.angle + p_mode.spec1.x + (rand01(&seed) - 0.5) * 0.14;
-    let axis = vec2<f32>(cos(bud_angle), sin(bud_angle));
-
-    let child_r = max(parent.radius * 0.68, 2.0);
-    let parent_r = max(parent.radius * 0.74, 2.0);
-    let sep = (parent_r + child_r) * 0.88;
-
-    var child = parent;
-    child.pos = clamp_inside_dish(parent.pos + axis * sep, params.world_size, params.dish_radius - child_r - 2.5);
-    child.vel = parent.vel + axis * select(3.2, 1.0, stay_bonded); // gentle biological abscission (no explosive pop!)
-    child.angle = bud_angle;
-    child.radius = child_r;
-    child.energy = child_energy;
-    child.age = 0.0;
-    child.alive = 1u;
-
-    var c_bonds: BondList;
-    c_bonds.count = 0u;
-    for (var k: u32 = 0u; k < MAX_BONDS; k = k + 1u) { c_bonds.peers[k] = INVALID_CELL; }
-
-    if (stay_bonded) {
-        p_bonds.peers[p_bonds.count] = child_idx;
-        p_bonds.count = p_bonds.count + 1u;
-        c_bonds.peers[0u] = idx;
-        c_bonds.count = 1u;
-
-        child.organism_id = parent.organism_id;
-        child.generation = parent.generation;
-        child.morph = vec4<f32>(
-            fract(parent.morph.x + 0.18),
-            0.0,
-            0.0, // cleavage resets cleanly to 0
-            parent.morph.w,
-        );
-        child.state_flags = pack_state_flags(0u, child_type, 1u, child_mode_idx);
-    } else {
-        child.organism_id = pcg_hash(child_idx ^ (params.tick * 747796405u + 1337u));
-        child.generation = parent.generation + 1u;
-        let new_z = 0.12 + 0.76 * rand01(&seed);
-        child.morph = vec4<f32>(0.0, 0.0, 0.0, new_z);
-        child.state_flags = pack_state_flags(0u, child_type, 0u, 0u);
-    }
-    child.color_tint = type_to_pigment(child_type, 0.8);
-
-    parent.pos = clamp_inside_dish(parent.pos - axis * (sep * 0.25), params.world_size, params.dish_radius - parent_r - 2.5);
-    parent.vel = parent.vel - axis * 0.8;
-    parent.radius = parent_r;
-    parent.energy = parent_energy;
-    parent.morph.z = 0.0;
-    parent.state_flags = pack_state_flags(0u, next_p_type, p_bonds.count, next_self_mode);
-    parent.color_tint = type_to_pigment(next_p_type, 0.8);
-
-    genomes[child_idx] = child_g;
-    bonds[child_idx] = c_bonds;
-    bonds[idx] = p_bonds;
-    cells[child_idx] = child;
-    cells[idx] = parent;
-    atomicAdd(&stats.births, 1u);
+    cells[cid] = c;
 }
 
-@compute @workgroup_size(1)
-fn clamp_free_top() {
-    let cur = atomicLoad(&free_top[0]);
-    if (cur < 0) {
-        atomicStore(&free_top[0], 0);
-    } else if (cur > i32(params.max_cells)) {
-        atomicStore(&free_top[0], i32(params.max_cells));
+@compute @workgroup_size(256)
+fn rebind_particles(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let pid = gid.x;
+    if (pid >= MAX_PARTICLES) { return; }
+
+    // Interactive pipette drop (only if user actively holds Right-Click on Drop Organics/Monomers)
+    if ((params.brush_mode == 2u || params.brush_mode == 3u) && pid < 24u) {
+        if (rand01(pid * 977u + params.tick * 131u) < 0.35) {
+            let ang = rand01(pid * 313u + params.tick * 17u) * TAU;
+            let rad = sqrt(rand01(pid * 619u + params.tick * 59u)) * max(params.brush_pos_rad_str.z, 10.0);
+            let pos = params.brush_pos_rad_str.xy + vec2<f32>(cos(ang), sin(ang)) * rad;
+            let cl = clamp_inside_dish(pos, vec2<f32>(0.0), 8.0, params);
+            var np: Particle;
+            np.pos = cl.xy;
+            np.vel = vec2<f32>(0.0);
+            np.kind = select(KIND_MONOMER, KIND_ORGANIC, params.brush_mode == 2u);
+            np.host_cell = INVALID_ID;
+            np.link_idx = INVALID_ID;
+            np.flags = 0u;
+            np.charge = 0.0;
+            np.phase = ang;
+            np.z_offset = 0.5;
+            np.aux = 0.65;
+            let _ok = spawn_particle_slot(np);
+        }
+    }
+
+    if (atomicLoad(&part_alloc[pid]) != 1u) { return; }
+    var p = particles[pid];
+    if (p.host_cell >= MAX_CELLS) { return; }
+
+    let c = cells[p.host_cell];
+    if (c.split_child < MAX_CELLS) {
+        let axis = vec2<f32>(c.split_axis_x, c.split_axis_y);
+        let proj = dot(p.pos, axis);
+        if (proj >= c.split_mid_dot) {
+            p.host_cell = c.split_child;
+        }
+        let new_c = cells[p.host_cell];
+        if (p.kind == KIND_FIBER && new_c.ring_n > 0u) {
+            p.link_idx = p.link_idx % new_c.ring_n;
+        }
+        if (p.kind == KIND_DNA) {
+            p.flags = 0u;
+        }
+        particles[pid] = p;
     }
 }

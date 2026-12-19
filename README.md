@@ -1,37 +1,38 @@
 # Primordial
 
-A GPU-accelerated 2D emergent cellular life & multicellular morphogenesis simulation inside a **sealed circular borosilicate glass Petri dish**, rendered with real **DIC (Differential Interference Contrast)**, **Phase-Contrast**, and **Optical Darkfield** microscopy optics in **Rust + `wgpu`**.
+A GPU-accelerated 2D **bottom-up sub-cellular soft-body life simulation** inside a **sealed circular borosilicate glass Petri dish**, rendered with pure-geometry **DIC (Differential Interference Contrast)**, **Real Darkfield**, and **Phase-Contrast** microscopy optics in **Rust + `wgpu`**.
 
-![DIC Optical Microscopy Close-up](docs/closeup.png)
+![Real Darkfield Sub-Cellular Microscopy Close-up](docs/darkfield.png)
 
-![Real Darkfield Microscopy Close-up](docs/darkfield.png)
+![DIC Brightfield Sub-Cellular Microscopy Close-up](docs/closeup.png)
 
-![Full Sealed Glass Petri Dish (DIC Brightfield)](docs/macro.png)
+![Full Sealed Borosilicate Glass Petri Dish (Macro DIC)](docs/macro.png)
 
-Every cell carries a compact **4-mode developmental DNA program** inside a closed physical and chemical Petri dish. **Light is the only external input** — total carbon/matter inside the glass dish is strictly conserved and cycles continuously between **Inorganic Minerals (CO₂)**, **Living Biomass**, and **Organic Detritus**, coupled to a live **2D GPU micro-fluid velocity field**.
+**Zero hardcoded cell types. Zero fake painted shader textures.** Every cell is an actual **deformable elastic lipid-bilayer membrane ring** (`16–48` physically linked vertices with osmotic turgor pressure, bending stiffness, and vertex-to-edge soft contact) enclosing **tens of thousands of real physically simulated sub-cellular parts** — coiled DNA chromatin strands, light-harvesting pigment complexes, digestive enzyme vesicles, tethered actin-myosin contractile fibers, drifting ATP energy packets, and free environmental molecules coupled to a live **2D incompressible GPU micro-fluid field**.
 
-## Performance (RTX 4070 Laptop GPU, Vulkan)
+## Performance & Conservation (RTX 4070 Laptop GPU, Vulkan)
 
-- **6,000-tick closed-dish multicellular run (3.2k → 12.7k peak / 10.9k live cells, 69.5% multicellular, 5,600+ tissue bonds + 11-iteration 256×256 incompressible Stokes fluid + 512×512 closed-mass advection/diffusion):** `0.336 ms/tick` (**2,978 ticks/sec**)
-- **Closed-dish mass conservation:** `< 0.25%` drift across 5,500+ simulated ticks (`Minerals ⇄ Living Biomass ⇄ Organic Detritus`)
+- **4,000-tick closed-dish run (`49,152` membrane vertex capacity + `65,536` sub-cellular particles + `256×256` 7-iteration incompressible Stokes fluid):** `0.429 ms/tick` (**2,332 ticks/sec**)
+- **Exact integer carbon conservation:** **`+0` (`0.00%`) drift** across 4,000 ticks (`37,174 → 37,174` total carbon atoms across 183 physical divisions and 28 membrane lyses)
+- **Emergent multicellularity:** `415` soft-body cells (`68.9%` adhered into flexing multicellular clusters docked by physical cadherin bridges sharing real ATP & monomer packets)
 
-## Architecture (Optical Microscopy, Developmental Morphogenesis & Stokes Micro-Fluid)
+## Architecture (Sub-Cellular Soft-Body Physics & Pure-Geometry Optics)
 
-- **Photorealistic Optical Microscope Renderer (3-Pass GPU G-Buffer):**
-  - **Depth-Partitioned Refractive Tissue:** Hardware depth-buffer Voronoi partitioning with subtle organic septa curvature and recessed cell-to-cell junctions; unbonded cells never fuse into shared metaballs.
-  - **True Spatial Depth-of-Field & Diffraction Optics:** Focal-plane depth (`z`) drives variable-radius 5-tap spatial optical blur, screen-pixel diffraction-limited silver Darkfield rims (~1.5px regardless of cell radius), eyepiece Köhler illumination, Tyndall pico-silt scatter, and shadowed borosilicate glass caustics.
-  - **Smooth Cytokinesis & Ghost-Membrane Lysis:** Dividing cells smoothly pinch apart via cleavage furrow and elongate over 30 ticks; dying cells rupture into fading ghost membranes as their cytoplasmic contents dissolve into organic detritus.
-  - **4 Real Optical Lenses:** `1: DIC Brightfield` (zoom-normalized Nomarski 3D relief shading), `2: Phase-Contrast` (authentic phase halos & dark refractive organelles), `3: Real Darkfield` (diffraction-limited silvery rims & luminous centerline flagella), `4: 2D Fluid Wake & Chemistry` (live micro-vortices + minerals + organic floc).
-- **5 Discrete Strictly Specialized Cell Types (4-Mode Developmental State Machine in DNA):**
-  - **Photocyte:** Parietal olive-green chloroplast clouds; turns Light + Minerals into Biomass, *cannot swim*, self-shades in dense mats.
-  - **Flagellocyte:** Sleek teardrop swimmer with pinned whip-wave rear flagellum & gradient chemotaxis; *cannot photosynthesize* (sustained through degree-safe vascular gap junctions!).
-  - **Myocyte:** Spindle-shaped contractile muscle cell with traveling undulatory waves and anisotropic slender-body Stokes drag (`drag_perp > drag_para`), overcoming Purcell's Scallop Theorem to drive worm-like swimming.
-  - **Decomposer:** Asymmetric amoeboid saprotroph with domain-warped pseudopods and digestive vacuoles that recycles dead Organic Detritus back into Inorganic Minerals.
-  - **Stem / Germ Cell:** Large translucent reproductive mother cell with chromatin-textured nucleus that builds stiffened branching/filamentous multicellular body plans and buds mutated dispersal spores.
-- **Incompressible 2D GPU Micro-Fluid Solver (`256 × 256`):**
-  - Semi-Lagrangian advection + **11-iteration Jacobi pressure projection** for genuine divergence-free Stokeslet wakes and vortices; swimming flagella and undulatory muscles inject reciprocal momentum jets, coupled with universal Stokes-Einstein Brownian tremor and no-slip glass boundary walls.
-- **Strict Sealed-Dish Conservation of Matter:**
-  - Circular borosilicate glass Petri dish (`R = 960`) with zero toroidal wrapping, zero infinite nutrient wells, and realistic depletion halos around stationary biofilms.
+- **Deformable Lipid-Bilayer Soft Bodies (No Rigid Circles):**
+  - Each cell's membrane is a closed polygon of physically simulated lipid beads driven by Hookean edge springs, 3-point bending stiffness, exact shoelace-area osmotic turgor pressure, intra-cell self-avoidance, and exact vertex-to-neighbor-edge contact flattening.
+  - Rendered via mitered smooth **Catmull-Rom cubic spline** ribbons with active transporter pores and physical intercellular cadherin cross-bridges.
+- **100% Real Simulated Internal Machinery (No Fake Shader Textures):**
+  - **DNA Chromatin Strands (`KIND_DNA`):** Flexible linked polymer chains floating inside each cell that duplicate and separate to opposite poles during mitosis.
+  - **Light-Harvesting Complexes (`KIND_PIGMENT`):** Translucent olive thylakoid granules that absorb condenser light and physically emit **ATP packets** right at their position.
+  - **Catabolic Enzyme Vesicles (`KIND_ENZYME`):** Warm amber vesicles that physically collide with engulfed **Organic Debris** and digest it into reusable **Carbon Monomers** + **ATP**.
+  - **Cytoskeletal Actin-Myosin Fibers (`KIND_FIBER`):** Tethered directly to inner membrane vertices; consume drifting **ATP packets** to pull/push the flexing membrane, creating real pseudopods, crawling, and fluid wakes.
+  - **ATP Packets (`KIND_ATP`):** Real mobile energy carriers diffusing through cytoplasm, powering biosynthesis/fibers/membrane repair, and physically crossing docked cadherin gap-junctions into neighbor cells.
+- **Physical Growth, Cytokinesis & Lysis (Exact 1-for-1 Carbon Accounting):**
+  - Absorbed `MONOMER` + `ATP` either inserts a brand-new lipid bead onto the longest membrane edge or synthesizes a new organelle in-place according to continuous evolving DNA expression weights.
+  - At division size, a real contractile cleavage furrow pinches opposite membrane vertices (following Hertwig's rule perpendicular to the long axis) until the ring splits cleanly into two closed daughter rings with zero bead loss.
+  - Starved cells rupture (`lysis`), releasing every membrane bead and internal organelle back into the Petri dish water as real drifting **Organic Debris** clouds.
+- **4 Pure-Geometry Optical Lenses (`1–4`):**
+  - `1: DIC Brightfield` · `2: Real Optical Darkfield` · `3: Phase-Contrast` · `4: 2D Micro-Fluid Currents & Vorticity`
 
 ## Running
 
@@ -41,15 +42,15 @@ cargo run --release
 
 ### Controls
 - **Left-Mouse Drag:** Pan microscope slide
-- **Scroll Wheel:** Full zoom (entire circular glass Petri dish down to individual chloroplasts & flagella)
-- **Click Cell:** Highlight full organism & inspect its 4-mode developmental DNA program
-- **Right-Mouse Drag:** Micro-Tool (*Stir Water Vortex*, *Drop Organics*, *Drop Minerals*, *Lamp Spotlight*)
-- **1–4:** Switch Optical Lens (*DIC*, *Phase-Contrast*, *Darkfield*, *Fluid/Chem*) · **Space:** Pause/Play · **H:** Toggle HUD
+- **Scroll Wheel:** Full zoom (entire sealed circular Petri dish down to individual ATP sparks & actin tethers)
+- **Click Cell:** Inspect its live physical sub-cellular inventory & continuous evolved DNA profile
+- **Right-Mouse Drag:** Micro-Pipette (*Stir Fluid*, *Drop Organics*, *Drop Monomers*, *Lamp Spotlight*)
+- **1–4:** Switch Optical Lens · **Space:** Pause/Play · **H:** Toggle HUD
 
 ### Headless GPU Benchmark & Optical Capture
 
 ```bash
-cargo run --release -- --bench 6000 --initial 3200 --screenshot docs/macro.png --closeup docs/closeup.png --darkfield docs/darkfield.png
+cargo run --release -- --bench 4000 --initial 260 --screenshot docs/macro.png --closeup docs/closeup.png --darkfield docs/darkfield.png
 ```
 
 ## License

@@ -13,7 +13,7 @@ fn main() {
 
     let args: Vec<String> = std::env::args().collect();
     let mut bench_ticks: Option<u32> = None;
-    let mut initial_cells: u32 = 3_200;
+    let mut initial_cells: u32 = 260;
     let mut seed: u64 = 42;
     let mut screenshot_path: Option<String> = None;
     let mut closeup_path: Option<String> = None;
@@ -103,11 +103,12 @@ fn run_headless_bench(
 
     let mut sim = Simulation::new(&device, &queue, initial_cells, seed);
     let s0 = sim.read_stats(&device, &queue, true);
-    let initial_mass = s0.total_mass;
+    let initial_carbon = s0.total_carbon;
     println!(
-        "Tick     0 | cells={:5} | multi={:5.1}% | MASS={:8.1} (Bio={:7.1} Org={:6.1} Min={:7.1}) | P:{} F:{} M:{} D:{} S:{}",
-        s0.live_count, 0.0, s0.total_mass, s0.total_biomass, s0.total_organics, s0.total_minerals,
-        s0.count_photo, s0.count_flag, s0.count_myo, s0.count_decomp, s0.count_stem,
+        "Tick     0 | cells={:4} (div={:2} adh={:4}) | CARBON={:6} | Lip={:5} Pig={:4} Enz={:4} Fib={:4} DNA={:4} ATP={:4} Mon={:5} Org={:5}",
+        s0.live_cells, s0.dividing_cells, s0.adhered_cells, s0.total_carbon,
+        s0.total_membrane_beads, s0.count_pigment, s0.count_enzyme, s0.count_fiber, s0.count_dna,
+        s0.count_atp, s0.count_monomer, s0.count_organic,
     );
 
     let sample_interval = (ticks / 8).clamp(50, 500);
@@ -118,27 +119,14 @@ fn run_headless_bench(
         sim.step_batch(&device, &queue, step);
         done += step;
         let s = sim.read_stats(&device, &queue, true);
-        let mpct = if s.live_count > 0 {
-            (s.bonded_cells as f32 / s.live_count as f32) * 100.0
-        } else { 0.0 };
-        let drift_pct = ((s.total_mass - initial_mass) / initial_mass.max(1.0)) * 100.0;
+        let drift = s.total_carbon as i64 - initial_carbon as i64;
         println!(
-            "Tick {:5} | cells={:5} | multi={:5.1}% (bonds={:5}) | MASS={:8.1} (Bio={:7.1} Org={:6.1} Min={:7.1}) drift={:+.2}% | P:{} F:{} M:{} D:{} S:{} | gen={}",
+            "Tick {:5} | cells={:4} (div={:2} adh={:4} +{} -{}) | CARBON={:6} ({:+}) | Lip={:5} Pig={:4} Enz={:4} Fib={:4} DNA={:4} ATP={:4} Mon={:5} Org={:5} | gen={}",
             done,
-            s.live_count,
-            mpct,
-            s.total_bonds,
-            s.total_mass,
-            s.total_biomass,
-            s.total_organics,
-            s.total_minerals,
-            drift_pct,
-            s.count_photo,
-            s.count_flag,
-            s.count_myo,
-            s.count_decomp,
-            s.count_stem,
-            s.max_generation,
+            s.live_cells, s.dividing_cells, s.adhered_cells, s.births, s.deaths,
+            s.total_carbon, drift,
+            s.total_membrane_beads, s.count_pigment, s.count_enzyme, s.count_fiber, s.count_dna,
+            s.count_atp, s.count_monomer, s.count_organic, s.max_generation,
         );
     }
     device.poll(wgpu::Maintain::Wait);
@@ -153,9 +141,9 @@ fn run_headless_bench(
     );
 
     let focus = sim
-        .find_largest_organism_center(&device, &queue)
-        .map(|(pos, count, org_id)| {
-            println!("Featured multicellular organism: org_id={org_id}, {count} bonded cells at ({:.1}, {:.1})", pos[0], pos[1]);
+        .find_featured_cluster(&device, &queue)
+        .map(|(pos, count, lin)| {
+            println!("Featured cluster: {count} cells (lineage #{lin}) at ({:.1}, {:.1})", pos[0], pos[1]);
             pos
         })
         .unwrap_or(DISH_CENTER);
@@ -171,14 +159,14 @@ fn run_headless_bench(
                 world_size: WORLD_SIZE,
                 dish_radius: DISH_RADIUS,
                 time: sim.params.time,
-                lens_mode: 0, // DIC Brightfield whole Petri dish!
-                field_res: FIELD_RES,
+                lens_mode: 0,
                 fluid_res: FLUID_RES,
-                selected_cell: INVALID_CELL,
-                selected_organism: INVALID_CELL,
-                show_fields: 1.0,
+                selected_cell: INVALID_ID,
+                selected_lineage: INVALID_ID,
+                show_fluid_overlay: 1.0,
                 optical_contrast: 1.05,
                 brush_active: 0.0,
+                _pad0: 0.0,
                 brush_pos_rad: [0.0, 0.0, 0.0, sim.params.lamp_angle],
             };
             renderer
@@ -191,48 +179,48 @@ fn run_headless_bench(
             let cam = CameraUniforms {
                 center: focus,
                 viewport: [1600.0, 1000.0],
-                zoom: 6.8,
+                zoom: 9.2, // Close enough to see flexing lipid bilayers, DNA strands, fibers, pigment & ATP!
                 world_size: WORLD_SIZE,
                 dish_radius: DISH_RADIUS,
                 time: sim.params.time,
-                lens_mode: 0, // DIC Brightfield close-up!
-                field_res: FIELD_RES,
+                lens_mode: 0,
                 fluid_res: FLUID_RES,
-                selected_cell: INVALID_CELL,
-                selected_organism: INVALID_CELL,
-                show_fields: 1.0,
-                optical_contrast: 1.15,
+                selected_cell: INVALID_ID,
+                selected_lineage: INVALID_ID,
+                show_fluid_overlay: 1.0,
+                optical_contrast: 1.12,
                 brush_active: 0.0,
+                _pad0: 0.0,
                 brush_pos_rad: [0.0, 0.0, 0.0, sim.params.lamp_angle],
             };
             renderer
                 .render_to_png(&device, &queue, &sim, &cam, 1600, 1000, &path)
                 .expect("closeup screenshot failed");
-            println!("Saved DIC close-up organism render -> {path}");
+            println!("Saved DIC close-up sub-cellular render -> {path}");
         }
 
         if let Some(path) = darkfield_path {
             let cam = CameraUniforms {
                 center: focus,
                 viewport: [1600.0, 1000.0],
-                zoom: 6.8,
+                zoom: 9.2,
                 world_size: WORLD_SIZE,
                 dish_radius: DISH_RADIUS,
                 time: sim.params.time,
-                lens_mode: 2, // Real Optical Darkfield close-up!
-                field_res: FIELD_RES,
+                lens_mode: 1, // Real Optical Darkfield!
                 fluid_res: FLUID_RES,
-                selected_cell: INVALID_CELL,
-                selected_organism: INVALID_CELL,
-                show_fields: 1.0,
+                selected_cell: INVALID_ID,
+                selected_lineage: INVALID_ID,
+                show_fluid_overlay: 1.0,
                 optical_contrast: 1.15,
                 brush_active: 0.0,
+                _pad0: 0.0,
                 brush_pos_rad: [0.0, 0.0, 0.0, sim.params.lamp_angle],
             };
             renderer
                 .render_to_png(&device, &queue, &sim, &cam, 1600, 1000, &path)
                 .expect("darkfield screenshot failed");
-            println!("Saved Real Darkfield close-up render -> {path}");
+            println!("Saved Real Darkfield close-up sub-cellular render -> {path}");
         }
     }
 }

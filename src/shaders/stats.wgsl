@@ -1,78 +1,113 @@
-// Phase 3 (Pass 1) GPU Telemetry & Exact Closed-Mass Balance (includes mid-lysis ghost biomass!).
+// Exact integer carbon conservation & continuous evolutionary trait telemetry.
+
+struct StatsAtomic {
+    live_cells: atomic<u32>,
+    dividing_cells: atomic<u32>,
+    adhered_cells: atomic<u32>,
+    max_generation: atomic<u32>,
+
+    births: atomic<u32>,
+    deaths: atomic<u32>,
+    total_membrane_beads: atomic<u32>,
+    total_adhesion_links_x2: atomic<u32>,
+
+    count_monomer: atomic<u32>,
+    count_organic: atomic<u32>,
+    count_atp: atomic<u32>,
+    count_pigment: atomic<u32>,
+
+    count_enzyme: atomic<u32>,
+    count_fiber: atomic<u32>,
+    count_dna: atomic<u32>,
+    free_water_particles: atomic<u32>,
+
+    sum_expr_pigment: atomic<u32>,
+    sum_expr_enzyme: atomic<u32>,
+    sum_expr_fiber: atomic<u32>,
+    sum_adhesion: atomic<u32>,
+}
 
 @group(0) @binding(0) var<uniform> params: SimParams;
-@group(0) @binding(1) var<storage, read> cells: array<CellState>;
-@group(0) @binding(2) var<storage, read> genomes: array<Genome>;
-@group(0) @binding(3) var<storage, read> fields: array<vec4<f32>>;
-@group(0) @binding(4) var<storage, read_write> stats: StatsGpu;
+@group(0) @binding(1) var<storage, read> cells: array<Cell>;
+@group(0) @binding(2) var<storage, read> particles: array<Particle>;
+@group(0) @binding(3) var<storage, read> part_alloc: array<u32>;
+@group(0) @binding(4) var<storage, read> alloc_cursors: array<u32>;
+@group(0) @binding(5) var<storage, read_write> stats: StatsAtomic;
 
 @compute @workgroup_size(1)
 fn stats_clear() {
-    atomicStore(&stats.live_count, 0u);
+    atomicStore(&stats.live_cells, 0u);
+    atomicStore(&stats.dividing_cells, 0u);
+    atomicStore(&stats.adhered_cells, 0u);
     atomicStore(&stats.max_generation, 0u);
-    atomicStore(&stats.bonded_cells, 0u);
-    atomicStore(&stats.total_bonds_x2, 0u);
-    atomicStore(&stats.sum_biomass_fp, 0u);
-    atomicStore(&stats.sum_minerals_fp, 0u);
-    atomicStore(&stats.sum_organics_fp, 0u);
-    atomicStore(&stats.count_photo, 0u);
-    atomicStore(&stats.count_flag, 0u);
-    atomicStore(&stats.count_myo, 0u);
-    atomicStore(&stats.count_decomp, 0u);
-    atomicStore(&stats.count_stem, 0u);
-    atomicStore(&stats.giant_cells, 0u);
+    atomicStore(&stats.births, alloc_cursors[2]);
+    atomicStore(&stats.deaths, alloc_cursors[3]);
+    atomicStore(&stats.total_membrane_beads, 0u);
+    atomicStore(&stats.total_adhesion_links_x2, 0u);
+    atomicStore(&stats.count_monomer, 0u);
+    atomicStore(&stats.count_organic, 0u);
+    atomicStore(&stats.count_atp, 0u);
+    atomicStore(&stats.count_pigment, 0u);
+    atomicStore(&stats.count_enzyme, 0u);
+    atomicStore(&stats.count_fiber, 0u);
+    atomicStore(&stats.count_dna, 0u);
+    atomicStore(&stats.free_water_particles, 0u);
+    atomicStore(&stats.sum_expr_pigment, 0u);
+    atomicStore(&stats.sum_expr_enzyme, 0u);
+    atomicStore(&stats.sum_expr_fiber, 0u);
+    atomicStore(&stats.sum_adhesion, 0u);
 }
 
-@compute @workgroup_size(1)
-fn stats_clear_events() {
-    atomicStore(&stats.births, 0u);
-    atomicStore(&stats.deaths, 0u);
+@compute @workgroup_size(64)
+fn stats_cells(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let cid = gid.x;
+    if (cid >= MAX_CELLS) { return; }
+    let c = cells[cid];
+    if (c.alive == 0u) { return; }
+
+    atomicAdd(&stats.live_cells, 1u);
+    if (c.alive == 2u) {
+        atomicAdd(&stats.dividing_cells, 1u);
+    }
+    if (c.counts_b.w > 0u) {
+        atomicAdd(&stats.adhered_cells, 1u);
+        atomicAdd(&stats.total_adhesion_links_x2, c.counts_b.w);
+    }
+    atomicMax(&stats.max_generation, c.generation);
+    atomicAdd(&stats.total_membrane_beads, c.ring_n);
+
+    let expr = normalize_expr(c.dna_expr);
+    atomicAdd(&stats.sum_expr_pigment, u32(expr.x * 1000.0));
+    atomicAdd(&stats.sum_expr_enzyme, u32(expr.y * 1000.0));
+    atomicAdd(&stats.sum_expr_fiber, u32(expr.z * 1000.0));
+    atomicAdd(&stats.sum_adhesion, u32(clamp(c.dna_mech.x, 0.0, 1.0) * 1000.0));
 }
 
 @compute @workgroup_size(256)
-fn stats_reduce_cells(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let idx = gid.x;
-    if (idx >= params.max_cells) { return; }
-    let c = cells[idx];
-    // Include lysing ghosts (alive == 3u) in biomass accounting so mass conservation is exact!
-    if (c.alive == 3u) {
-        atomicAdd(&stats.sum_biomass_fp, u32(clamp(round(c.energy * 64.0), 0.0, 65535.0)));
-        return;
+fn stats_parts(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let pid = gid.x;
+    if (pid >= MAX_PARTICLES) { return; }
+    let st = part_alloc[pid];
+    if (st != 1u && st != 2u) { return; }
+    let p = particles[pid];
+    if (p.kind == KIND_EMPTY) { return; }
+
+    if (p.host_cell >= MAX_CELLS) {
+        atomicAdd(&stats.free_water_particles, 1u);
     }
-    if (c.alive != 1u) { return; }
-
-    let bcount = unpack_bond_count(c.state_flags);
-    let ctype = unpack_cell_type(c.state_flags);
-
-    atomicAdd(&stats.live_count, 1u);
-    atomicMax(&stats.max_generation, c.generation);
-    if (bcount >= 1u) {
-        atomicAdd(&stats.bonded_cells, 1u);
-        atomicAdd(&stats.total_bonds_x2, bcount);
+    if (p.kind == KIND_MONOMER) {
+        atomicAdd(&stats.count_monomer, 1u);
+    } else if (p.kind == KIND_ORGANIC) {
+        atomicAdd(&stats.count_organic, 1u);
+    } else if (p.kind == KIND_ATP) {
+        atomicAdd(&stats.count_atp, 1u);
+    } else if (p.kind == KIND_PIGMENT) {
+        atomicAdd(&stats.count_pigment, 1u);
+    } else if (p.kind == KIND_ENZYME) {
+        atomicAdd(&stats.count_enzyme, 1u);
+    } else if (p.kind == KIND_FIBER) {
+        atomicAdd(&stats.count_fiber, 1u);
+    } else if (p.kind == KIND_DNA) {
+        atomicAdd(&stats.count_dna, 1u);
     }
-    if (c.radius > 5.0) {
-        atomicAdd(&stats.giant_cells, 1u);
-    }
-
-    if (ctype == TYPE_PHOTOCYTE) { atomicAdd(&stats.count_photo, 1u); }
-    else if (ctype == TYPE_FLAGELLOCYTE) { atomicAdd(&stats.count_flag, 1u); }
-    else if (ctype == TYPE_MYOCYTE) { atomicAdd(&stats.count_myo, 1u); }
-    else if (ctype == TYPE_DECOMPOSER) { atomicAdd(&stats.count_decomp, 1u); }
-    else { atomicAdd(&stats.count_stem, 1u); }
-
-    atomicAdd(&stats.sum_biomass_fp, u32(clamp(round(c.energy * 64.0), 0.0, 65535.0)));
-}
-
-@compute @workgroup_size(16, 16)
-fn stats_reduce_fields(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let res = params.field_res;
-    if (gid.x >= res || gid.y >= res) { return; }
-    if (!pixel_inside_dish(i32(gid.x), i32(gid.y), i32(res), params.world_size, params.dish_radius)) {
-        return;
-    }
-    let f = fields[gid.y * res + gid.x];
-    let m_fp = u32(clamp(round(f.y * 64.0), 0.0, 65535.0));
-    let o_fp = u32(clamp(round(f.z * 64.0), 0.0, 65535.0));
-    if (m_fp > 0u) { atomicAdd(&stats.sum_minerals_fp, m_fp); }
-    if (o_fp > 0u) { atomicAdd(&stats.sum_organics_fp, o_fp); }
 }
