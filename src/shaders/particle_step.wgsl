@@ -237,9 +237,25 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let base_v = cid * MAX_VERTS;
     let expr = normalize_expr(c.dna_expr);
 
-    // 1. Cytoplasmic viscosity + Brownian thermal motion
-    let k_cyto_brown = select(2.6, 5.4, p.kind <= KIND_ATP);
+    // 1. Cytoplasmic viscosity + Brownian thermal motion + real cytoskeletal cytoplasmic streaming (cyclosis!)
+    let k_cyto_brown = select(2.2, 4.8, p.kind <= KIND_ATP);
     var force = (c.vel - p.vel) * 4.5 + brownian_dir * k_cyto_brown;
+
+    if (c.counts_a.z > 0u && p.kind != KIND_FIBER) {
+        let rel_c = p.pos - c.centroid;
+        let rl = length(rel_c);
+        let eq_r = max(sqrt(c.area / PI), 4.0);
+        let r_frac = clamp(rl / eq_r, 0.0, 1.2);
+        let stream_str = min(f32(c.counts_a.z) * 0.24, 1.8) * (0.45 + c.metabolic_flash * 0.8);
+        // Fountain cyclosis: subtle forward flow in core, returning cortical circulation around inner rim!
+        if (rl > 0.4) {
+            let perp_pol = vec2<f32>(-c.polarity.y, c.polarity.x);
+            let side_sign = select(-1.0, 1.0, dot(rel_c, perp_pol) >= 0.0);
+            let tang = vec2<f32>(-rel_c.y, rel_c.x) / rl * side_sign;
+            let fountain = mix(c.polarity, tang, smoothstep(0.28, 0.72, r_frac));
+            force += fountain * stream_str;
+        }
+    }
 
     // 2. Local cytoplasmic neighborhood scan (steric packing + real chemical collisions!)
     let b0 = pos_to_bucket(p.pos, params.world_size, params.grid_dim);
@@ -407,16 +423,15 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         let to_anchor = anchor_pt - p.pos;
         force += to_anchor * 5.5;
 
-        // When charged with real ATP, contract rhythmically to push/pull the membrane -> real amoeboid crawling!
+        // When charged with real ATP, drive coherent peristaltic pseudopod waves along the flexing membrane!
         if (p.charge > 0.04) {
-            p.phase += params.dt * 4.2;
-            p.charge = max(0.0, p.charge - 0.0085);
+            p.phase += params.dt * 3.6;
+            p.charge = max(0.0, p.charge - 0.0080);
             let align = dot(tv.normal, c.polarity);
-            let wave = 0.55 + 0.45 * sin(p.phase + f32(k_tether) * 0.45);
-            // Leading edge vertices push OUTWARD (extending real pseudopods!);
-            // Trailing edge vertices pull INWARD (retracting the rear uropod!)
-            let stroke = align * wave * 5.8;
-            let mem_push = tv.normal * stroke + c.polarity * (wave * 2.1);
+            let wave = 0.58 + 0.42 * sin(f32(k_tether) * 0.55 - params.time * 3.4 + p.phase * 0.3);
+            let softness = 1.25 - 0.55 * clamp(c.dna_mech.y, 0.15, 1.0);
+            let stroke = align * wave * 5.2 * softness;
+            let mem_push = tv.normal * stroke + c.polarity * (wave * 2.4 * softness);
             add_vert_impulse(base_v + k_tether, mem_push);
             // Equal-and-opposite cytoplasmic streaming recoil on the fiber itself!
             force -= mem_push * 0.28;

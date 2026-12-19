@@ -190,18 +190,21 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         final_col = dic;
     }
     // =========================================================================
-    // LENS 1: REAL OPTICAL DARKFIELD (SILVER DIFFRACTION RIMS ON DEEP ABYSS)
+    // LENS 1: REAL OPTICAL DARKFIELD (SILKY PHOTOGRAPHIC REFRACTION ON DEEP ABYSS)
     // =========================================================================
     else if (cam.lens_mode == 1u) {
-        let abyss = vec3<f32>(0.018, 0.024, 0.030) * kohler;
-        let grad_mag = length(grad) * 5.2 * zoom_gain;
-        // Real membranes, filaments & organelle rims scatter crisp silvery-tinted light!
-        let silver_rim = clamp(scatter * 0.88 + grad_mag * 0.45, 0.0, 1.35);
-        let body_glow = pigment_rgb * (density * 0.34 + scatter * 0.55);
-        let rim_tint = mix(vec3<f32>(0.86, 0.91, 0.95), pigment_rgb * 0.6 + vec3<f32>(0.45), density * 0.55);
-        final_col = abyss + body_glow + rim_tint * (silver_rim * 0.72);
+        let abyss = vec3<f32>(0.014, 0.020, 0.025) * kohler;
+        let grad_mag = length(grad) * 3.8 * zoom_gain;
+        // Soft photographic darkfield scatter (zero chalky 100%-white wireframe blowout!)
+        let raw_scatter = scatter * 0.82 + grad_mag * 0.36;
+        let soft_rim = raw_scatter / (1.0 + raw_scatter * 0.55);
+        let body_glow = pigment_rgb * (density * 0.28 + scatter * 0.44);
+        let rim_tint = mix(vec3<f32>(0.82, 0.88, 0.92), pigment_rgb * 0.55 + vec3<f32>(0.45), density * 0.55);
+        let raw_df = abyss + body_glow + rim_tint * (soft_rim * 0.68);
+        // Gentle filmic shoulder so dense adhered tissues stay translucent & detailed!
+        final_col = raw_df / (vec3<f32>(1.0) + raw_df * 0.22);
         // Subtle dish meniscus internal reflection
-        final_col += vec3<f32>(0.10, 0.12, 0.14) * smoothstep(dish_r - 12.0, dish_r, dist_dish);
+        final_col += vec3<f32>(0.08, 0.10, 0.12) * smoothstep(dish_r - 12.0, dish_r, dist_dish);
     }
     // =========================================================================
     // LENS 2: PHASE-CONTRAST MICROSCOPY (COOL GREY-BLUE PHASE HALOS)

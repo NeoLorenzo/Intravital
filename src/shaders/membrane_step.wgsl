@@ -159,7 +159,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     var best_contact_cid = INVALID_ID;
     var best_contact_d2 = 24.0;
 
-    let steric_r = 3.45;
+    let steric_r = 2.15;
     let steric_r2 = steric_r * steric_r;
 
     for (var dy = -1; dy <= 1; dy = dy + 1) {
@@ -193,31 +193,32 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 let d = sqrt(d2);
                 let dir = diff / d;
 
-                // Also check if our vertex slipped slightly inside neighbor cell's centroid side -> strong outward expel!
-                let to_oc = v.pos - oc.centroid;
-                let ov_rad2 = dot(closest_p - oc.centroid, closest_p - oc.centroid);
-                let penetrated = dot(to_oc, to_oc) < ov_rad2 * 0.96;
+                // Exact local outward normal of neighbor's membrane edge (100% valid for elongated & concave cells!)
+                let edge_n = normalize(ov.normal + ov_next.normal + vec2<f32>(1e-4, 0.0));
+                let signed_d = dot(diff, edge_n);
+                let penetrated = (signed_d < 0.0) && (d < 4.5);
 
                 if (d2 < best_contact_d2) {
                     best_contact_d2 = d2;
                     best_contact_cid = ov.cell_id;
                 }
 
-                // Soft-body membrane-to-membrane steric contact (creates REAL flat tissue walls without overlap!)
+                // Soft-body membrane-to-membrane steric contact (creates REAL flat tissue walls without taffy stretching!)
                 if (penetrated) {
-                    let out_n = normalize(to_oc + vec2<f32>(1e-4, 0.0));
-                    force += out_n * 42.0;
+                    let push = clamp(12.0 + abs(signed_d) * 16.0, 12.0, 26.0);
+                    force += edge_n * push;
+                    force += (ov.vel - v.vel) * 0.45;
                 } else if (d2 < steric_r2) {
                     let overlap = (steric_r - d) / steric_r;
-                    force += dir * (overlap * 38.0);
+                    force += dir * (overlap * 26.0);
                     force += (ov.vel - v.vel) * (0.42 * overlap);
                 } else {
                     // Emergent cadherin adhesion strictly outside steric wall!
                     let adh_pair = sqrt(max(0.0, adh_self * oc.dna_mech.x * params.adhesion_scale));
                     let kin_mul = select(0.55, 1.2, oc.lineage_id == c.lineage_id);
-                    if (adh_pair * kin_mul > 0.22 && d < 5.5) {
-                        let pull_str = (adh_pair * kin_mul - 0.18) * 6.8;
-                        let eq_gap = 3.85;
+                    if (adh_pair * kin_mul > 0.22 && d < 5.0) {
+                        let pull_str = (adh_pair * kin_mul - 0.18) * 7.2;
+                        let eq_gap = 2.25;
                         force -= dir * ((d - eq_gap) * pull_str);
                         if (d2 < best_adh_d2) {
                             best_adh_d2 = d2;
@@ -250,6 +251,17 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             let fall = (1.0 - bd / br);
             force += tang * (fall * params.brush_pos_rad_str.w * 18.0);
         }
+    }
+
+    // Gentle curved meniscus cushion near the glass Petri wall so cells stay in open water
+    let dish_c = vec2<f32>(params.world_size * 0.5);
+    let rel_wall = v.pos - dish_c;
+    let dist_wall = length(rel_wall);
+    let cushion_r = params.dish_radius - 36.0;
+    if (dist_wall > cushion_r && dist_wall > 1.0) {
+        let wn = rel_wall / dist_wall;
+        let depth = (dist_wall - cushion_r) / 36.0;
+        force -= wn * (depth * depth * 16.0);
     }
 
     // 10. Couple to 2D incompressible micro-fluid + overdamped low-Reynolds Stokes drag

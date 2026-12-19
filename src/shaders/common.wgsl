@@ -175,13 +175,14 @@ fn dish_light_at(pos: vec2<f32>, params: SimParams) -> f32 {
     let dish_c = vec2<f32>(params.world_size * 0.5);
     let rel = (pos - dish_c) / max(params.dish_radius, 1.0);
     let r2 = dot(rel, rel);
-    // Realistic oblique microscope condenser illumination across the circular dish
-    let lamp_dir = vec2<f32>(cos(params.lamp_angle), sin(params.lamp_angle));
-    let directional = 0.72 + 0.38 * dot(rel, lamp_dir);
-    let condenser = exp(-r2 * 0.28);
+    // Centered radial Kohler condenser illumination (brightest in open water, dim near glass wall -> ZERO wall pile-up!)
+    let condenser = exp(-r2 * 0.72);
+    // Gentle drifting thermal/caustic light patches in open water so cells explore naturally
+    let t = params.time * 0.035;
+    let light_patch = 0.88 + 0.16 * sin(rel.x * 3.4 + t) * cos(rel.y * 3.1 - t * 0.8);
     var day_mul = 1.0;
     if (params.day_night_cycle != 0u) {
-        day_mul = 0.28 + 0.72 * max(0.0, sin(params.time * 0.045));
+        day_mul = 0.30 + 0.70 * max(0.0, sin(params.time * 0.045));
     }
     var spot = 0.0;
     if (params.brush_mode == 4u) {
@@ -189,7 +190,7 @@ fn dish_light_at(pos: vec2<f32>, params: SimParams) -> f32 {
         let br = max(params.brush_pos_rad_str.z, 10.0);
         spot = 1.5 * exp(-(d * d) / (br * br * 0.65));
     }
-    return max(0.08, params.light_intensity * directional * condenser * day_mul + spot);
+    return max(0.06, params.light_intensity * condenser * light_patch * day_mul + spot);
 }
 
 fn clamp_inside_dish(pos: vec2<f32>, vel: vec2<f32>, margin: f32, params: SimParams) -> vec4<f32> {

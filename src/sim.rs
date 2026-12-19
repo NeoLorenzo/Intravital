@@ -41,6 +41,7 @@ pub struct Simulation {
     cell_geom_pipe: wgpu::ComputePipeline,
     particle_step_pipe: wgpu::ComputePipeline,
     membrane_step_pipe: wgpu::ComputePipeline,
+    membrane_pbd_pipe: wgpu::ComputePipeline,
     cell_lifecycle_pipe: wgpu::ComputePipeline,
     rebind_particles_pipe: wgpu::ComputePipeline,
     fluid_advect_pipe: wgpu::ComputePipeline,
@@ -55,6 +56,7 @@ pub struct Simulation {
     cell_geom_bgs: [wgpu::BindGroup; 2],    // indexed by vert_ping
     part_step_bgs: [[wgpu::BindGroup; 2]; 2], // [vert_ping][fluid_ping]
     mem_step_bgs: [[wgpu::BindGroup; 2]; 2],  // [vert_ping (in->1-in)][fluid_ping]
+    mem_pbd_bgs: [wgpu::BindGroup; 2],        // indexed by vert_ping
     lifecycle_bgs: [wgpu::BindGroup; 2],    // indexed by vert_ping
     fluid_advect_bgs: [wgpu::BindGroup; 2], // indexed by fluid_ping (in -> 1-in, writes pressure_a)
     fluid_jacobi_bgs: [[wgpu::BindGroup; 2]; 2], // [adv_fluid_idx][press_in_idx]
@@ -170,6 +172,7 @@ impl Simulation {
         let grid_sh = load_shader("grid", include_str!("shaders/grid.wgsl"));
         let geom_sh = load_shader("cell_geom", include_str!("shaders/cell_geom.wgsl"));
         let mem_sh = load_shader("membrane_step", include_str!("shaders/membrane_step.wgsl"));
+        let pbd_sh = load_shader("membrane_pbd", include_str!("shaders/membrane_pbd.wgsl"));
         let part_sh = load_shader("particle_step", include_str!("shaders/particle_step.wgsl"));
         let life_sh = load_shader("lifecycle", include_str!("shaders/lifecycle.wgsl"));
         let fluid_sh = load_shader("fluid_step", include_str!("shaders/fluid_step.wgsl"));
@@ -256,6 +259,13 @@ impl Simulation {
             ],
         });
         let membrane_step_pipe = make_pipe("membrane_step", &bgl_mem, &mem_sh, "main");
+
+        // 4B. Membrane PBD Inextensible Constraint Projection BGL
+        let bgl_pbd = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("bgl_pbd"),
+            entries: &[u_ent(0), s_ent(1, false), s_ent(2, false)],
+        });
+        let membrane_pbd_pipe = make_pipe("membrane_pbd", &bgl_pbd, &pbd_sh, "main");
 
         // 5. Lifecycle BGL
         let bgl_life = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -381,6 +391,19 @@ impl Simulation {
             [mk_mem_bg(1, 0), mk_mem_bg(1, 1)],
         ];
 
+        let mk_pbd_bg = |vp: usize| {
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("bg_pbd"),
+                layout: &bgl_pbd,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: params_buf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 1, resource: cells_buf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 2, resource: verts_bufs[vp].as_entire_binding() },
+                ],
+            })
+        };
+        let mem_pbd_bgs = [mk_pbd_bg(0), mk_pbd_bg(1)];
+
         let mk_life_bg = |vp: usize| {
             device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("bg_life"),
@@ -464,6 +487,7 @@ impl Simulation {
             cell_geom_pipe,
             particle_step_pipe,
             membrane_step_pipe,
+            membrane_pbd_pipe,
             cell_lifecycle_pipe,
             rebind_particles_pipe,
             fluid_advect_pipe,
@@ -476,6 +500,7 @@ impl Simulation {
             cell_geom_bgs,
             part_step_bgs,
             mem_step_bgs,
+            mem_pbd_bgs,
             lifecycle_bgs,
             fluid_advect_bgs,
             fluid_jacobi_bgs,
@@ -641,7 +666,7 @@ impl Simulation {
 
             // 2. Seed real physical internal machinery drawn strictly from continuous dna_expr!
             let w_org = e_pig + e_enz + e_fib;
-            let n_org = rng.gen_range(10..=15);
+            let n_org = rng.gen_range(16..=22);
             for _ in 0..n_org {
                 if p_cursor >= MAX_PARTICLES as usize { break; }
                 let a = rng.gen::<f32>() * std::f32::consts::TAU;
@@ -838,9 +863,13 @@ impl Simulation {
             let next_vp = 1 - vp;
             self.vert_ping = next_vp;
 
-            // 6. Lifecycle (growth insertion, physical cytokinesis split, lysis) + daughter rebind
+            // 6. PBD Inextensible Lipid Bilayer Projection + Lifecycle + daughter rebind
             {
                 let mut cp = enc.begin_compute_pass(&Default::default());
+                cp.set_pipeline(&self.membrane_pbd_pipe);
+                cp.set_bind_group(0, &self.mem_pbd_bgs[next_vp], &[]);
+                cp.dispatch_workgroups((MAX_CELLS + 63) / 64, 1, 1);
+
                 cp.set_pipeline(&self.cell_lifecycle_pipe);
                 cp.set_bind_group(0, &self.lifecycle_bgs[next_vp], &[]);
                 cp.dispatch_workgroups((MAX_CELLS + 63) / 64, 1, 1);

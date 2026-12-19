@@ -1,6 +1,6 @@
-// Pass 3: Real physically simulated sub-cellular organelles, fibers, DNA beads, ATP packets,
-// and free water monomers / organic debris rendered at their exact physical positions.
-// ZERO fake shader noise — every dot/vesicle you see is a real simulated entity!
+// Pass 3: Real physically simulated sub-cellular organelles, fibers, chromatin, ATP & water molecules
+// rendered with authentic UNSTAINED OPTICAL MICROSCOPY refraction (translucent glass/lipid/chlorophyll
+// rather than opaque colored Skittles confetti!).
 
 struct CameraUniforms {
     center: vec2<f32>,
@@ -70,41 +70,40 @@ fn vs_main(
         is_free = 1.0;
     }
 
-    // True relative biophysical scale + subtle organic size/aspect variation per physical particle
     let h_sz = rand01(pid * 2654435761u + 17u);
-    let sz_var = 0.78 + h_sz * 0.44;
+    let sz_var = 0.76 + h_sz * 0.48;
     var aspect = 1.0;
-    var rot_ang = p.phase;
+    let rot_ang = p.phase;
 
     if (p.kind == KIND_MONOMER) {
-        rad = 0.36 * sz_var;
+        rad = 0.34 * sz_var;
     } else if (p.kind == KIND_ORGANIC) {
-        rad = 0.66 * sz_var;
-        aspect = 1.28; // irregular organic lipid/peptide floc flecks
+        rad = 0.70 * sz_var;
+        aspect = 1.32;
     } else if (p.kind == KIND_ATP) {
-        rad = 0.44;
+        rad = 0.40;
     } else if (p.kind == KIND_PIGMENT) {
-        rad = 1.08 * sz_var; // organic oval chloroplast / thylakoid complexes
-        aspect = 1.36;
+        rad = 1.15 * sz_var; // Translucent olive thylakoid ellipsoid
+        aspect = 1.42;
     } else if (p.kind == KIND_ENZYME) {
-        rad = 0.92 * sz_var; // translucent digestive enzyme vesicles
-        aspect = 1.12;
+        rad = 0.96 * sz_var; // Refractive translucent secretory/digestive droplet
+        aspect = 1.10;
     } else if (p.kind == KIND_FIBER) {
-        rad = 0.62 * sz_var; // compact actin-myosin motor anchor
+        rad = 0.55 * sz_var; // Fine actin-myosin cortical motor complex
         aspect = 1.25;
     } else if (p.kind == KIND_DNA) {
-        rad = 0.68 * (0.85 + h_sz * 0.30); // chromatin nucleosome bead along polymer fiber
-        aspect = 1.18;
+        // Wider soft nucleoid chromatin halo so adjacent DNA beads merge into a coherent translucent nucleus!
+        rad = 1.55 * (0.88 + h_sz * 0.24);
+        aspect = 1.15;
     }
 
-    // At macro zoom, keep free dust subtle so cells & tissues dominate cleanly
     if (is_free > 0.5 && cam.zoom < 1.1) {
         if (p.kind == KIND_MONOMER && (pid & 3u) != 0u) { return out; }
     }
 
     let dof_blur = clamp(abs(z_d - 0.5) * 1.85, 0.0, 1.0);
-    let min_px = select(1.10, 0.80, is_free > 0.5) / max(cam.zoom, 0.28);
-    let draw_r = max(rad * (1.0 + dof_blur * 0.25), min_px);
+    let min_px = select(1.05, 0.75, is_free > 0.5) / max(cam.zoom, 0.28);
+    let draw_r = max(rad * (1.0 + dof_blur * 0.30), min_px);
 
     var q = vec2<f32>(-1.0, -1.0);
     if (vidx == 1u) { q = vec2<f32>(1.0, -1.0); }
@@ -137,61 +136,64 @@ fn fs_main(in: VsOut) -> FsOut {
     if (r2 > 1.0) { discard; }
     let r = sqrt(r2);
     let dome = sqrt(max(0.0, 1.0 - r2));
-    let rim = smoothstep(0.45, 0.92, r) * (1.0 - smoothstep(0.92, 1.0, r));
+    let soft_fall = exp(-r2 * 2.6);
+    let rim = smoothstep(0.42, 0.88, r) * (1.0 - smoothstep(0.88, 1.0, r));
     let dof_blur = clamp(abs(in.z_depth - 0.5) * 1.85, 0.0, 1.0);
     let focus_w = 1.0 - dof_blur * 0.45;
 
     let kind = u32(round(in.kind_f));
-    var col = vec3<f32>(0.7, 0.72, 0.74);
+    var col = vec3<f32>(0.76, 0.79, 0.78);
     var phase_h = 0.0;
     var scatter = 0.0;
     var w = 0.0;
 
     if (kind == KIND_MONOMER) {
-        // Tiny translucent dissolved carbon/mineral dust speck
-        col = vec3<f32>(0.68, 0.76, 0.80);
-        let f_scale = select(0.55, 0.28, in.is_free > 0.5);
-        phase_h = dome * 0.14 * f_scale;
-        scatter = dome * 0.26 * f_scale * focus_w;
-        w = dome * 0.25 * f_scale;
+        // Ultra-subtle dissolved crystalline water speck
+        col = vec3<f32>(0.72, 0.78, 0.80);
+        let f_scale = select(0.48, 0.24, in.is_free > 0.5);
+        phase_h = soft_fall * 0.12 * f_scale;
+        scatter = soft_fall * 0.24 * f_scale * focus_w;
+        w = soft_fall * 0.22 * f_scale;
     } else if (kind == KIND_ORGANIC) {
-        // Warm translucent amber organic floc debris
-        col = vec3<f32>(0.62, 0.48, 0.28);
-        let f_scale = select(0.85, 0.52, in.is_free > 0.5);
-        phase_h = dome * 0.28 * f_scale;
-        scatter = (dome * 0.35 + rim * 0.35) * f_scale * focus_w;
-        w = dome * 0.55 * f_scale;
+        // Translucent wispy organic lipid/protein floc debris
+        col = vec3<f32>(0.68, 0.60, 0.46);
+        let f_scale = select(0.70, 0.46, in.is_free > 0.5);
+        phase_h = soft_fall * 0.24 * f_scale;
+        scatter = (soft_fall * 0.22 + rim * 0.34) * f_scale * focus_w;
+        w = soft_fall * 0.44 * f_scale;
     } else if (kind == KIND_ATP) {
-        // Pinpoint luminous pearl-gold chemical energy packet
-        let core = exp(-r2 * 4.5);
-        col = vec3<f32>(0.98, 0.88, 0.54);
-        phase_h = core * 0.18;
-        scatter = core * (0.75 + in.aux * 0.45);
-        w = core * 0.65;
+        // Delicate warm-ivory micro-vesicle / ATP shuttle sparkle
+        let core = exp(-r2 * 5.2);
+        col = vec3<f32>(0.93, 0.91, 0.80);
+        phase_h = core * 0.12;
+        scatter = core * (0.48 + in.aux * 0.30) * focus_w;
+        w = core * 0.38;
     } else if (kind == KIND_PIGMENT) {
-        // Natural olive-green chlorophyll thylakoid granule (refractive translucent ellipsoid)
-        col = mix(vec3<f32>(0.20, 0.42, 0.18), vec3<f32>(0.34, 0.56, 0.26), dome * 0.6 + in.aux * 0.3);
-        phase_h = dome * 0.48;
-        scatter = (dome * 0.28 + rim * 0.62) * focus_w;
-        w = dome * 0.88;
-    } else if (kind == KIND_ENZYME) {
-        // Translucent warm amber digestive enzyme vesicle
-        col = mix(vec3<f32>(0.66, 0.44, 0.18), vec3<f32>(0.82, 0.62, 0.30), dome * 0.7);
-        phase_h = dome * 0.44;
-        scatter = (dome * 0.30 + rim * 0.68) * focus_w;
-        w = dome * 0.82;
-    } else if (kind == KIND_FIBER) {
-        // Rose-silver contractile actin-myosin motor complex
-        col = mix(vec3<f32>(0.66, 0.40, 0.42), vec3<f32>(0.82, 0.58, 0.58), in.aux * 0.5);
-        phase_h = dome * 0.34;
-        scatter = (dome * 0.32 + rim * 0.58) * focus_w;
-        w = dome * 0.72;
-    } else if (kind == KIND_DNA) {
-        // Refractive cool slate-violet chromatin nucleosome bead
-        col = vec3<f32>(0.42, 0.50, 0.68);
+        // Natural muted olive-chlorophyll translucent thylakoid ellipsoid (refractive rim + soft body!)
+        col = mix(vec3<f32>(0.30, 0.46, 0.25), vec3<f32>(0.44, 0.58, 0.36), dome * 0.5 + in.aux * 0.25);
         phase_h = dome * 0.42;
-        scatter = (dome * 0.36 + rim * 0.55) * focus_w;
-        w = dome * 0.78;
+        scatter = (soft_fall * 0.16 + rim * 0.48) * focus_w;
+        w = (soft_fall * 0.58 + rim * 0.22);
+    } else if (kind == KIND_ENZYME) {
+        // Translucent warm-ivory/amber refractive secretory vesicle (bright refractive shell, clear center!)
+        col = mix(vec3<f32>(0.74, 0.65, 0.48), vec3<f32>(0.86, 0.80, 0.68), rim * 0.6);
+        phase_h = dome * 0.36;
+        scatter = (soft_fall * 0.14 + rim * 0.56) * focus_w;
+        w = (soft_fall * 0.36 + rim * 0.34);
+    } else if (kind == KIND_FIBER) {
+        // Subtle silvery-warm cortical actin-myosin anchor node
+        col = vec3<f32>(0.78, 0.73, 0.70);
+        phase_h = soft_fall * 0.24;
+        scatter = (soft_fall * 0.22 + rim * 0.36) * focus_w;
+        w = soft_fall * 0.42;
+    } else if (kind == KIND_DNA) {
+        // Coherent translucent refractive nucleoid/chromatin cloud + denser inner nucleosome core!
+        let halo = exp(-r2 * 2.2);
+        let core = exp(-r2 * 10.0);
+        col = mix(vec3<f32>(0.68, 0.73, 0.78), vec3<f32>(0.54, 0.60, 0.69), core * 0.65);
+        phase_h = halo * 0.28 + core * 0.22;
+        scatter = (halo * 0.14 + core * 0.32) * focus_w;
+        w = halo * 0.36 + core * 0.34;
     }
 
     var out: FsOut;

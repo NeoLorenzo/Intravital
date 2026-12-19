@@ -67,10 +67,13 @@ fn fluid_advect(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     var vel = (adv + lap * 0.24) * 0.985 + vec2<f32>(jx, jy) * 0.5;
 
-    // Gentle thermal convection drift inside the warmed microscope Petri dish
+    // Gentle divergence-free thermal convection swirls inside open dish (vanishes near glass rim!)
     let rel_c = (world_pos - vec2<f32>(params.world_size * 0.5)) / params.dish_radius;
-    let conv_ang = params.time * 0.03 + rel_c.x * 2.1 - rel_c.y * 1.7;
-    vel += vec2<f32>(cos(conv_ang), sin(conv_ang)) * 0.008;
+    let r2_c = dot(rel_c, rel_c);
+    let interior_mask = smoothstep(0.92, 0.55, r2_c);
+    let psi_x = cos(rel_c.x * 3.0 + params.time * 0.025) * sin(rel_c.y * 3.0 - params.time * 0.02);
+    let psi_y = sin(rel_c.x * 3.0 + params.time * 0.025) * cos(rel_c.y * 3.0 - params.time * 0.02);
+    vel += vec2<f32>(psi_y, -psi_x) * (0.012 * interior_mask);
 
     // Interactive pipette stir vortex (brush_mode == 1)
     if (params.brush_mode == 1u) {

@@ -112,8 +112,8 @@ impl MicroscopeRenderer {
             label: Some("bgl_cyto"),
             entries: &[
                 uniform_entry(0),
-                ro_buf(1, wgpu::ShaderStages::VERTEX),
-                ro_buf(2, wgpu::ShaderStages::VERTEX),
+                ro_buf(1, wgpu::ShaderStages::VERTEX_FRAGMENT),
+                ro_buf(2, wgpu::ShaderStages::VERTEX_FRAGMENT),
             ],
         });
         let bgl_mem = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -237,7 +237,7 @@ impl MicroscopeRenderer {
             layout: Some(&pl_mem),
             vertex: wgpu::VertexState {
                 module: &mem_shader,
-                entry_point: Some("vs_membrane"),
+                entry_point: Some("vs_bridges"),
                 buffers: &[],
                 compilation_options: Default::default(),
             },
@@ -484,15 +484,15 @@ impl MicroscopeRenderer {
                 timestamp_writes: None,
             });
 
-            // Pass 1: Real flexing cytoplasm polygons
+            // Pass 1: Concave-safe exact polygon-SDF cytoplasm gel & grazing-angle Fresnel lipid bilayer
             rp.set_pipeline(&self.cyto_pipe);
             rp.set_bind_group(0, &self.cyto_bgs[vp], &[]);
-            rp.draw(0..(MAX_VERTS * 3), 0..MAX_CELLS);
+            rp.draw(0..6, 0..MAX_CELLS);
 
-            // Pass 2A: Real Catmull-Rom lipid bilayer membranes & cadherin adhesion bridges
+            // Pass 2A: Delicate cadherin intercellular adhesion bridges
             rp.set_pipeline(&self.mem_pipe);
             rp.set_bind_group(0, &self.mem_bgs[vp], &[]);
-            rp.draw(0..30, 0..TOTAL_VERTS);
+            rp.draw(0..6, 0..TOTAL_VERTS);
 
             // Pass 2B: Real cytoskeletal actin-myosin tether filaments & coiled DNA strands
             rp.set_pipeline(&self.fil_pipe);
