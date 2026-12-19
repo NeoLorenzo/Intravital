@@ -1,4 +1,4 @@
-// Phase 3 GPU Telemetry & Exact Closed-Mass Balance Reduction (64 bytes).
+// Phase 3 (Pass 1) GPU Telemetry & Exact Closed-Mass Balance (includes mid-lysis ghost biomass!).
 
 @group(0) @binding(0) var<uniform> params: SimParams;
 @group(0) @binding(1) var<storage, read> cells: array<CellState>;
@@ -34,6 +34,11 @@ fn stats_reduce_cells(@builtin(global_invocation_id) gid: vec3<u32>) {
     let idx = gid.x;
     if (idx >= params.max_cells) { return; }
     let c = cells[idx];
+    // Include lysing ghosts (alive == 3u) in biomass accounting so mass conservation is exact!
+    if (c.alive == 3u) {
+        atomicAdd(&stats.sum_biomass_fp, u32(clamp(round(c.energy * 64.0), 0.0, 65535.0)));
+        return;
+    }
     if (c.alive != 1u) { return; }
 
     let bcount = unpack_bond_count(c.state_flags);

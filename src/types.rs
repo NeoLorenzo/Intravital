@@ -136,7 +136,7 @@ impl Default for SimParams {
             light_intensity: 1.05,
             lamp_angle: -0.65,
             mutation_scale: 1.0,
-            fluid_drag: 3.1,
+            fluid_drag: 6.2, // True overdamped Low-Reynolds-Number Stokes drag!
             basal_cost: 0.0024,
             bond_stiffness_scale: 1.0,
             diffusion_rate: 0.16,

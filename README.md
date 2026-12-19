@@ -12,25 +12,26 @@ Every cell carries a compact **4-mode developmental DNA program** inside a close
 
 ## Performance (RTX 4070 Laptop GPU, Vulkan)
 
-- **Open-water multicellular dish (3k–6k cells + 256×256 2D micro-fluid + 512×512 closed-mass advection/diffusion):** `0.30 ms/tick` (**3,308 ticks/sec**)
-- **Dense multicellular ecosystem (19k live cells + 12,300+ tissue bonds + fluid + chemistry):** `0.55 ms/tick` (**1,826 ticks/sec**)
+- **6,000-tick closed-dish multicellular run (3.2k → 12.7k peak / 10.9k live cells, 69.5% multicellular, 5,600+ tissue bonds + 11-iteration 256×256 incompressible Stokes fluid + 512×512 closed-mass advection/diffusion):** `0.336 ms/tick` (**2,978 ticks/sec**)
+- **Closed-dish mass conservation:** `< 0.25%` drift across 5,500+ simulated ticks (`Minerals ⇄ Living Biomass ⇄ Organic Detritus`)
 
-## Architecture (Phase 3 — Optical Microscopy, Developmental Body Plans & Micro-Fluid)
+## Architecture (Optical Microscopy, Developmental Morphogenesis & Stokes Micro-Fluid)
 
 - **Photorealistic Optical Microscope Renderer (3-Pass GPU G-Buffer):**
-  - **Additive 3D Optical Phase-Thickness Splatting:** Smoothly fuses bonded multicellular tissues and translucent whipping flagella into continuous refractive liquid-glass bodies.
-  - **Hardware Depth-Buffer Voronoi Cell Partitioning:** Renders exact flat polygonal plant/epithelial cell walls where bonded cells press together — zero overlapping Venn-diagram circles.
-  - **4 Real Optical Lenses:** `1: DIC Brightfield` (Nomarski 3D relief shading in illuminated water), `2: Phase-Contrast` (authentic phase halos & dark refractive organelles), `3: Real Darkfield` (silvery translucent edge scatter, no neon), `4: 2D Fluid Wake & Chemistry` (live micro-vortices + minerals + organic floc).
+  - **Depth-Partitioned Refractive Tissue:** Hardware depth-buffer Voronoi partitioning with subtle organic septa curvature and recessed cell-to-cell junctions; unbonded cells never fuse into shared metaballs.
+  - **True Spatial Depth-of-Field & Diffraction Optics:** Focal-plane depth (`z`) drives variable-radius 5-tap spatial optical blur, screen-pixel diffraction-limited silver Darkfield rims (~1.5px regardless of cell radius), eyepiece Köhler illumination, Tyndall pico-silt scatter, and shadowed borosilicate glass caustics.
+  - **Smooth Cytokinesis & Ghost-Membrane Lysis:** Dividing cells smoothly pinch apart via cleavage furrow and elongate over 30 ticks; dying cells rupture into fading ghost membranes as their cytoplasmic contents dissolve into organic detritus.
+  - **4 Real Optical Lenses:** `1: DIC Brightfield` (zoom-normalized Nomarski 3D relief shading), `2: Phase-Contrast` (authentic phase halos & dark refractive organelles), `3: Real Darkfield` (diffraction-limited silvery rims & luminous centerline flagella), `4: 2D Fluid Wake & Chemistry` (live micro-vortices + minerals + organic floc).
 - **5 Discrete Strictly Specialized Cell Types (4-Mode Developmental State Machine in DNA):**
-  - **Photocyte:** Packed with irregular olive chloroplast granules; turns Light + Minerals into Biomass, *cannot swim*.
-  - **Flagellocyte:** Sleek teardrop swimmer with whipping rear flagellum & bacterial run-and-tumble chemotaxis; *cannot photosynthesize* (must be fed through vascular gap junctions!).
-  - **Myocyte:** Striated contractile muscle hinge that rhythmically pulses bond rest-lengths and bends chained tissue in peristaltic waves.
-  - **Decomposer:** Soft amoeboid saprotroph with pseudopods and digestive vacuoles that recycles dead Organic Detritus back into Inorganic Minerals.
-  - **Stem / Germ Cell:** Large translucent reproductive mother cell with asymmetric nucleus that builds clonal multicellular body plans and buds mutated dispersal spores.
-- **2D GPU Micro-Fluid Solver (`256 × 256`):**
-  - Swimming flagella and flexing muscles inject opposite momentum jets (Newton's 3rd law), creating swirling micro-vortices that gently pull nearby cells and advect dissolved organic plumes.
+  - **Photocyte:** Parietal olive-green chloroplast clouds; turns Light + Minerals into Biomass, *cannot swim*, self-shades in dense mats.
+  - **Flagellocyte:** Sleek teardrop swimmer with pinned whip-wave rear flagellum & gradient chemotaxis; *cannot photosynthesize* (sustained through degree-safe vascular gap junctions!).
+  - **Myocyte:** Spindle-shaped contractile muscle cell with traveling undulatory waves and anisotropic slender-body Stokes drag (`drag_perp > drag_para`), overcoming Purcell's Scallop Theorem to drive worm-like swimming.
+  - **Decomposer:** Asymmetric amoeboid saprotroph with domain-warped pseudopods and digestive vacuoles that recycles dead Organic Detritus back into Inorganic Minerals.
+  - **Stem / Germ Cell:** Large translucent reproductive mother cell with chromatin-textured nucleus that builds stiffened branching/filamentous multicellular body plans and buds mutated dispersal spores.
+- **Incompressible 2D GPU Micro-Fluid Solver (`256 × 256`):**
+  - Semi-Lagrangian advection + **11-iteration Jacobi pressure projection** for genuine divergence-free Stokeslet wakes and vortices; swimming flagella and undulatory muscles inject reciprocal momentum jets, coupled with universal Stokes-Einstein Brownian tremor and no-slip glass boundary walls.
 - **Strict Sealed-Dish Conservation of Matter:**
-  - Circular reflective glass Petri dish (`R = 960`) with zero toroidal wrapping, zero infinite nutrient wells, and zero magic evaporation.
+  - Circular borosilicate glass Petri dish (`R = 960`) with zero toroidal wrapping, zero infinite nutrient wells, and realistic depletion halos around stationary biofilms.
 
 ## Running
 

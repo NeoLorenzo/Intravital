@@ -1,4 +1,5 @@
-// Non-wrapping Euclidean GPU kin cross-linking inside the circular Petri dish.
+// Non-wrapping Euclidean kin cross-linking respecting per-cell-type bond caps
+// (Flagellocytes stay exterior 1-bond thrusters; Myocytes stay 2-bond hinges!).
 
 @group(0) @binding(0) var<uniform> params: SimParams;
 @group(0) @binding(1) var<storage, read> cells: array<CellState>;
@@ -26,8 +27,10 @@ fn bond_propose(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (c.alive != 1u) { return; }
 
     let g = genomes[idx];
-    if (g.tissue_w.y < 0.35) { return; }
-    let max_b = cell_max_bonds(g);
+    // Only high-crosslink genomes zip into sheets/rosettes -> preserves elongated filaments, fronds & swimming worms!
+    if (g.tissue_w.y < 0.62) { return; }
+    let ctype = unpack_cell_type(c.state_flags);
+    let max_b = cell_max_bonds_for_type(g, ctype);
     let my_b = bonds[idx];
     if (my_b.count >= max_b || my_b.count >= MAX_BONDS) { return; }
 
@@ -58,14 +61,15 @@ fn bond_propose(@builtin(global_invocation_id) gid: vec3<u32>) {
                 if (cj.alive != 1u || cj.organism_id != c.organism_id) { continue; }
 
                 let gj = genomes[j];
-                if (gj.tissue_w.y < 0.35) { continue; }
+                if (gj.tissue_w.y < 0.62) { continue; }
+                let jtype = unpack_cell_type(cj.state_flags);
                 let jb = bonds[j];
-                if (jb.count >= cell_max_bonds(gj) || jb.count >= MAX_BONDS) { continue; }
+                if (jb.count >= cell_max_bonds_for_type(gj, jtype) || jb.count >= MAX_BONDS) { continue; }
                 if (already_bonded(my_b, j)) { continue; }
 
                 let d = cj.pos - c.pos;
                 let d2 = dot(d, d);
-                let max_d = (c.radius + cj.radius) * 1.42;
+                let max_d = (c.radius + cj.radius) * 1.40;
                 if (d2 < max_d * max_d && d2 < best_d2) {
                     best_d2 = d2;
                     best_j = j;

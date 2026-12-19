@@ -7,8 +7,10 @@ struct OpticalTargets {
     height: u32,
     _thick_tex: wgpu::Texture,
     thick_view: wgpu::TextureView,
-    _int_tex: wgpu::Texture,
-    int_view: wgpu::TextureView,
+    _int_a_tex: wgpu::Texture,
+    int_a_view: wgpu::TextureView,
+    _int_b_tex: wgpu::Texture,
+    int_b_view: wgpu::TextureView,
     _depth_tex: wgpu::Texture,
     depth_view: wgpu::TextureView,
     comp_bgs: [wgpu::BindGroup; 2], // matches sim.ping
@@ -172,6 +174,16 @@ impl MicroscopeRenderer {
                     },
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 5,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
             ],
         });
 
@@ -263,11 +275,18 @@ impl MicroscopeRenderer {
             fragment: Some(wgpu::FragmentState {
                 module: &gbuf_shader,
                 entry_point: Some("fs_voronoi_cell"),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: wgpu::TextureFormat::Rgba16Float,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
+                targets: &[
+                    Some(wgpu::ColorTargetState {
+                        format: wgpu::TextureFormat::Rgba16Float,
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    }),
+                    Some(wgpu::ColorTargetState {
+                        format: wgpu::TextureFormat::Rgba16Float,
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    }),
+                ],
                 compilation_options: Default::default(),
             }),
             primitive: wgpu::PrimitiveState::default(),
@@ -382,8 +401,10 @@ impl MicroscopeRenderer {
 
         let thick_tex = make_color_tex("opt_thickness");
         let thick_view = thick_tex.create_view(&Default::default());
-        let int_tex = make_color_tex("opt_interior");
-        let int_view = int_tex.create_view(&Default::default());
+        let int_a_tex = make_color_tex("opt_int_a");
+        let int_a_view = int_a_tex.create_view(&Default::default());
+        let int_b_tex = make_color_tex("opt_int_b");
+        let int_b_view = int_b_tex.create_view(&Default::default());
         let depth_tex = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("opt_voronoi_depth"),
             size,
@@ -422,7 +443,11 @@ impl MicroscopeRenderer {
                     },
                     wgpu::BindGroupEntry {
                         binding: 4,
-                        resource: wgpu::BindingResource::TextureView(&int_view),
+                        resource: wgpu::BindingResource::TextureView(&int_a_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 5,
+                        resource: wgpu::BindingResource::TextureView(&int_b_view),
                     },
                 ],
             })
@@ -435,8 +460,10 @@ impl MicroscopeRenderer {
             height: size.height,
             _thick_tex: thick_tex,
             thick_view,
-            _int_tex: int_tex,
-            int_view,
+            _int_a_tex: int_a_tex,
+            int_a_view,
+            _int_b_tex: int_b_tex,
+            int_b_view,
             _depth_tex: depth_tex,
             depth_view,
             comp_bgs,
@@ -491,18 +518,28 @@ impl MicroscopeRenderer {
             pass.draw(0..6, 0..MAX_CELLS);
         }
 
-        // Pass 2: Hardware Depth-Buffer Voronoi cell partitioning + internal organelles
+        // Pass 2: 2-Target Hardware Depth-Buffer Voronoi cell partitioning + unbled pigments + organelles
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("voronoi_interior_pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &self.targets.int_view,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
+                color_attachments: &[
+                    Some(wgpu::RenderPassColorAttachment {
+                        view: &self.targets.int_a_view,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    }),
+                    Some(wgpu::RenderPassColorAttachment {
+                        view: &self.targets.int_b_view,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    }),
+                ],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                     view: &self.targets.depth_view,
                     depth_ops: Some(wgpu::Operations {

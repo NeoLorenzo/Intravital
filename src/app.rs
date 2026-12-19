@@ -402,7 +402,7 @@ impl App {
                         }
                         ui.add(egui::Slider::new(&mut gpu.sim.params.mutation_scale, 0.0..=3.0).text("Mutation Rate"));
                         ui.add(egui::Slider::new(&mut gpu.sim.params.bond_stiffness_scale, 0.3..=2.2).text("Tissue Stiffness"));
-                        ui.add(egui::Slider::new(&mut gpu.sim.params.fluid_drag, 1.0..=6.0).text("Water Viscosity"));
+                        ui.add(egui::Slider::new(&mut gpu.sim.params.fluid_drag, 2.0..=10.0).text("Water Viscosity"));
                     });
 
                     ui.collapsing("Micro-Tool (Right-Drag)", |ui| {

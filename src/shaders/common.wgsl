@@ -1,7 +1,7 @@
-// Shared WGSL structs & helpers for Primordial Phase 3:
+// Shared WGSL structs & helpers for Primordial Phase 3 (Pass 1 Realism Upgrade):
 // - 5 Discrete strictly specialized cell types (Photocyte, Flagellocyte, Myocyte, Decomposer, Stem)
-// - 4-Mode Developmental State Machine DNA
-// - Sealed Circular Glass Petri Dish + Closed Conservation of Matter + 2D Micro-Fluid Field
+// - Smooth pre-mitotic cleavage & gradual ghost-membrane lysis (alive=3)
+// - Exact Closed Conservation of Matter + Dissolved O2 (channel w) + Incompressible 2D Micro-Fluid
 
 const INVALID_CELL: u32 = 0xFFFFFFFFu;
 const MAX_BONDS: u32 = 6u;
@@ -25,12 +25,12 @@ struct CellState {
     energy: f32,
     age: f32,
 
-    alive: u32,
+    alive: u32,       // 0=dead, 1=alive, 2=reclaim_now, 3=lysing_ghost
     generation: u32,
     organism_id: u32,
     state_flags: u32, // [0..4]=flags, [4..8]=cell_type, [8..12]=bond_count, [12..14]=dev_mode
 
-    morph: vec4<f32>,      // x=morph_phase, y=contraction (-1..1), z=vasc_flow, w=z_depth
+    morph: vec4<f32>,      // x=morph_phase, y=contraction (-1..1), z=mitosis_cleavage_or_lysis (0..1), w=z_depth (0.15..0.85)
     color_tint: vec4<f32>, // rgb=natural biological pigment, a=metabolic activity
 };
 
@@ -146,8 +146,12 @@ fn pixel_inside_dish(gx: i32, gy: i32, res: i32, ws: f32, dish_r: f32) -> bool {
     return dot(d, d) <= dish_r * dish_r;
 }
 
-fn cell_max_bonds(g: Genome) -> u32 {
-    return u32(clamp(round(g.tissue_w.x * 5.0), 0.0, 6.0));
+// Per-cell-type bond limit: Flagellocytes stay 1-bond exterior thrusters; Myocytes stay 2-bond hinges!
+fn cell_max_bonds_for_type(g: Genome, ctype: u32) -> u32 {
+    let base_max = u32(clamp(round(g.tissue_w.x * 5.0), 1.0, 6.0));
+    if (ctype == TYPE_FLAGELLOCYTE) { return 1u; }
+    if (ctype == TYPE_MYOCYTE) { return min(base_max, 2u); }
+    return base_max;
 }
 
 fn mode_cell_type(m: DevMode) -> u32 {
@@ -158,23 +162,23 @@ fn cell_capacity_for_mode(m: DevMode) -> f32 {
     let ctype = mode_cell_type(m);
     let r = clamp(m.spec1.y, 2.5, 8.8);
     let area = (r / 3.5) * (r / 3.5);
-    let stem_bonus = select(1.0, 1.75, ctype == TYPE_STEM);
-    return max(m.spec1.z, 1.15) * (0.45 + 0.55 * area) * stem_bonus;
+    let stem_bonus = select(1.0, 1.55, ctype == TYPE_STEM);
+    return max(m.spec1.z, 0.95) * (0.45 + 0.55 * area) * stem_bonus;
 }
 
-// Natural biological microscope pigments (no neon!)
+// Natural biological microscope pigments (muted authentic microscopy palette)
 fn type_to_pigment(ctype: u32, activity: f32) -> vec4<f32> {
-    var col = vec3<f32>(0.62, 0.62, 0.58);
+    var col = vec3<f32>(0.64, 0.63, 0.58);
     if (ctype == TYPE_PHOTOCYTE) {
-        col = vec3<f32>(0.34, 0.54, 0.28); // Natural olive chlorophyll
+        col = vec3<f32>(0.34, 0.54, 0.27); // Natural olive chlorophyll
     } else if (ctype == TYPE_FLAGELLOCYTE) {
-        col = vec3<f32>(0.54, 0.64, 0.68); // Translucent cool glass-teal
+        col = vec3<f32>(0.54, 0.65, 0.70); // Translucent cool glass-teal
     } else if (ctype == TYPE_MYOCYTE) {
-        col = vec3<f32>(0.68, 0.46, 0.42); // Subtle warm muscular ochre-rose
+        col = vec3<f32>(0.68, 0.48, 0.44); // Subtle muscular ochre-rose
     } else if (ctype == TYPE_DECOMPOSER) {
-        col = vec3<f32>(0.68, 0.55, 0.34); // Warm organic amber-sienna
+        col = vec3<f32>(0.68, 0.55, 0.34); // Warm saprotroph amber-sienna
     } else {
-        col = vec3<f32>(0.65, 0.64, 0.59); // Milky ivory stem cell
+        col = vec3<f32>(0.66, 0.65, 0.60); // Pearlescent ivory stem cell
     }
     return vec4<f32>(col, clamp(activity, 0.0, 1.0));
 }

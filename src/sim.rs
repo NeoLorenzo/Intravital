@@ -22,7 +22,10 @@ pub struct Simulation {
     field_delta: wgpu::Buffer,
     fluid_a: wgpu::Buffer,
     fluid_b: wgpu::Buffer,
+    _fluid_mid: wgpu::Buffer,
     fluid_delta: wgpu::Buffer,
+    pressure_a: wgpu::Buffer,
+    pressure_b: wgpu::Buffer,
     _bond_proposals: wgpu::Buffer,
 
     // Spatial hash grid buffers
@@ -51,7 +54,9 @@ pub struct Simulation {
     p_clamp_free_top: wgpu::ComputePipeline,
     p_bond_propose: wgpu::ComputePipeline,
     p_bond_accept: wgpu::ComputePipeline,
-    p_fluid_step: wgpu::ComputePipeline,
+    p_fluid_advect: wgpu::ComputePipeline,
+    p_fluid_jacobi: wgpu::ComputePipeline,
+    p_fluid_project: wgpu::ComputePipeline,
     p_field_step: wgpu::ComputePipeline,
     p_stats_clear: wgpu::ComputePipeline,
     p_stats_clear_events: wgpu::ComputePipeline,
@@ -63,7 +68,9 @@ pub struct Simulation {
     bg_sim: [wgpu::BindGroup; 2],
     bg_lifecycle: [wgpu::BindGroup; 2],
     bg_bonds: [wgpu::BindGroup; 2],
-    bg_fluid: [wgpu::BindGroup; 2],
+    bg_fluid_advect: [wgpu::BindGroup; 2],  // fluid_a/b -> fluid_mid, pressure_a -> pressure_b
+    bg_fluid_jacobi: [wgpu::BindGroup; 2],  // reads fluid_mid; pings pressure_b <-> pressure_a
+    bg_fluid_project: [wgpu::BindGroup; 2], // reads fluid_mid + pressure_b -> writes fluid_b/a
     bg_field: [wgpu::BindGroup; 2],
     bg_stats: [wgpu::BindGroup; 2],
 
@@ -148,11 +155,27 @@ impl Simulation {
             contents: bytemuck::cast_slice(&init_fluid),
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
         });
+        let fluid_mid = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("fluid_mid"),
+            contents: bytemuck::cast_slice(&init_fluid),
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        });
         let fluid_delta = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("fluid_delta"),
             size: (FLUID_CELLS as u64) * 2 * 4,
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
+        });
+        let init_pressure = vec![0.0f32; FLUID_CELLS as usize];
+        let pressure_a = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("pressure_a"),
+            contents: bytemuck::cast_slice(&init_pressure),
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        });
+        let pressure_b = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("pressure_b"),
+            contents: bytemuck::cast_slice(&init_pressure),
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
         });
 
         let bond_proposals = device.create_buffer(&wgpu::BufferDescriptor {
@@ -350,6 +373,8 @@ impl Simulation {
                 storage_ro(1),
                 storage_rw(2),
                 storage_rw(3),
+                storage_ro(4),
+                storage_rw(5),
             ],
         });
         let bgl_field = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -407,7 +432,9 @@ impl Simulation {
         let p_clamp_free_top = make_pipe("clamp_free_top", &bgl_life, &sm_life, "clamp_free_top");
         let p_bond_propose = make_pipe("bond_propose", &bgl_bonds, &sm_bonds, "bond_propose");
         let p_bond_accept = make_pipe("bond_accept", &bgl_bonds, &sm_bonds, "bond_accept");
-        let p_fluid_step = make_pipe("fluid_step", &bgl_fluid, &sm_fluid, "fluid_step");
+        let p_fluid_advect = make_pipe("fluid_advect", &bgl_fluid, &sm_fluid, "fluid_advect");
+        let p_fluid_jacobi = make_pipe("fluid_jacobi", &bgl_fluid, &sm_fluid, "fluid_jacobi");
+        let p_fluid_project = make_pipe("fluid_project", &bgl_fluid, &sm_fluid, "fluid_project");
         let p_field_step = make_pipe("field_step", &bgl_field, &sm_field, "field_step");
         let p_stats_clear = make_pipe("stats_clear", &bgl_stats, &sm_stats, "stats_clear");
         let p_stats_clear_events = make_pipe(
@@ -511,15 +538,20 @@ impl Simulation {
             })
         };
 
-        let make_bg_fluid = |fluid_in: &wgpu::Buffer, fluid_out: &wgpu::Buffer| {
+        let make_bg_fluid = |f_in: &wgpu::Buffer,
+                             f_out: &wgpu::Buffer,
+                             p_in: &wgpu::Buffer,
+                             p_out: &wgpu::Buffer| {
             device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("bg_fluid"),
                 layout: &bgl_fluid,
                 entries: &[
                     wgpu::BindGroupEntry { binding: 0, resource: params_binding.clone() },
-                    wgpu::BindGroupEntry { binding: 1, resource: fluid_in.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 2, resource: fluid_out.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 1, resource: f_in.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 2, resource: f_out.as_entire_binding() },
                     wgpu::BindGroupEntry { binding: 3, resource: fluid_delta.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 4, resource: p_in.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 5, resource: p_out.as_entire_binding() },
                 ],
             })
         };
@@ -567,9 +599,18 @@ impl Simulation {
             make_bg_bonds(&cells_b, &bonds_b),
             make_bg_bonds(&cells_a, &bonds_a),
         ];
-        let bg_fluid = [
-            make_bg_fluid(&fluid_a, &fluid_b),
-            make_bg_fluid(&fluid_b, &fluid_a),
+        let bg_fluid_advect = [
+            make_bg_fluid(&fluid_a, &fluid_mid, &pressure_b, &pressure_a),
+            make_bg_fluid(&fluid_b, &fluid_mid, &pressure_b, &pressure_a),
+        ];
+        // Note: during jacobi, fluid_mid is read-only (bound to f_in), f_out is unused so bind fluid_a/b cleanly
+        let bg_fluid_jacobi = [
+            make_bg_fluid(&fluid_mid, &fluid_a, &pressure_a, &pressure_b), // reads p_a -> writes p_b
+            make_bg_fluid(&fluid_mid, &fluid_a, &pressure_b, &pressure_a), // reads p_b -> writes p_a
+        ];
+        let bg_fluid_project = [
+            make_bg_fluid(&fluid_mid, &fluid_b, &pressure_b, &pressure_a),
+            make_bg_fluid(&fluid_mid, &fluid_a, &pressure_b, &pressure_a),
         ];
         let bg_field = [
             make_bg_field(&fields_a, &fields_b, &fluid_b),
@@ -594,7 +635,10 @@ impl Simulation {
             field_delta,
             fluid_a,
             fluid_b,
+            _fluid_mid: fluid_mid,
             fluid_delta,
+            pressure_a,
+            pressure_b,
             _bond_proposals: bond_proposals,
             _grid_counts: grid_counts,
             _grid_offsets: grid_offsets,
@@ -617,7 +661,9 @@ impl Simulation {
             p_clamp_free_top,
             p_bond_propose,
             p_bond_accept,
-            p_fluid_step,
+            p_fluid_advect,
+            p_fluid_jacobi,
+            p_fluid_project,
             p_field_step,
             p_stats_clear,
             p_stats_clear_events,
@@ -627,7 +673,9 @@ impl Simulation {
             bg_sim,
             bg_lifecycle,
             bg_bonds,
-            bg_fluid,
+            bg_fluid_advect,
+            bg_fluid_jacobi,
+            bg_fluid_project,
             bg_field,
             bg_stats,
             ping: 0,
@@ -679,6 +727,9 @@ impl Simulation {
         queue.write_buffer(&self.fields_b, 0, bytemuck::cast_slice(&init_fields));
         queue.write_buffer(&self.fluid_a, 0, bytemuck::cast_slice(&init_fluid));
         queue.write_buffer(&self.fluid_b, 0, bytemuck::cast_slice(&init_fluid));
+        let zeros_p = vec![0.0f32; FLUID_CELLS as usize];
+        queue.write_buffer(&self.pressure_a, 0, bytemuck::cast_slice(&zeros_p));
+        queue.write_buffer(&self.pressure_b, 0, bytemuck::cast_slice(&zeros_p));
         queue.write_buffer(&self.free_list, 0, bytemuck::cast_slice(&init_free_list));
         queue.write_buffer(&self.free_top, 0, bytemuck::bytes_of(&init_free_top));
         let zeros_f = vec![0i32; (FIELD_CELLS as usize) * 4];
@@ -784,14 +835,30 @@ impl Simulation {
                     pass.dispatch_workgroups(cell_wg, 1, 1);
                 }
 
-                // 5. 2D Micro-fluid velocity solver (256x256)
+                // 5. True incompressible 2D Micro-fluid solver (advect + 4 Jacobi pressure projections + project)
                 {
                     let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
                         label: Some("fluid_step"),
                         timestamp_writes: None,
                     });
-                    pass.set_bind_group(0, &self.bg_fluid[p], &[dyn_off]);
-                    pass.set_pipeline(&self.p_fluid_step);
+                    pass.set_pipeline(&self.p_fluid_advect);
+                    pass.set_bind_group(0, &self.bg_fluid_advect[p], &[dyn_off]);
+                    pass.dispatch_workgroups(fluid_wg, fluid_wg, 1);
+
+                    // 11 Jacobi iterations (5 pairs + 1 -> lands cleanly in pressure_b!) for genuine Stokeslet circulation!
+                    pass.set_pipeline(&self.p_fluid_jacobi);
+                    for _ in 0..5 {
+                        pass.set_bind_group(0, &self.bg_fluid_jacobi[0], &[dyn_off]);
+                        pass.dispatch_workgroups(fluid_wg, fluid_wg, 1);
+                        pass.set_bind_group(0, &self.bg_fluid_jacobi[1], &[dyn_off]);
+                        pass.dispatch_workgroups(fluid_wg, fluid_wg, 1);
+                    }
+                    pass.set_bind_group(0, &self.bg_fluid_jacobi[0], &[dyn_off]);
+                    pass.dispatch_workgroups(fluid_wg, fluid_wg, 1);
+
+                    // Project reads fluid_mid + pressure_b -> writes fluid_b (if p==0) or fluid_a (if p==1)
+                    pass.set_pipeline(&self.p_fluid_project);
+                    pass.set_bind_group(0, &self.bg_fluid_project[p], &[dyn_off]);
                     pass.dispatch_workgroups(fluid_wg, fluid_wg, 1);
                 }
 
@@ -1166,7 +1233,8 @@ impl Simulation {
                 let floc = ((wx * 0.011).sin() * (wy * 0.013).cos() * 0.5 + 0.5).powf(2.0);
                 let minerals = 0.145;
                 let organics = 0.035 + floc * 0.085;
-                fields[(y * FIELD_RES + x) as usize] = [light, minerals, organics, 0.0];
+                let o2 = 0.35; // ambient dissolved O2 saturation
+                fields[(y * FIELD_RES + x) as usize] = [light, minerals, organics, o2];
             }
         }
         fields

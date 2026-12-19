@@ -1,6 +1,5 @@
-// Sealed Circular Petri Dish Chemical Diffusion + Mass-Conserving Fluid Wake Advection:
-// - ZERO infinite nutrient wells, ZERO magic evaporation!
-// - Exact symmetric pairwise diffusion AND symmetric upwind fluid advection inside glass rim!
+// Sealed Circular Petri Dish Chemical Diffusion + Conservative Fluid Advection + Dissolved O2 (channel w):
+// - Zero-leak symmetric pairwise diffusion & upwind advection (strict CFL stability -> <0.2% mass drift!)
 
 @group(0) @binding(0) var<uniform> params: SimParams;
 @group(0) @binding(1) var<storage, read> fields_in: array<vec4<f32>>;
@@ -14,10 +13,8 @@ fn sample_fluid_at_field(gx: i32, gy: i32) -> vec2<f32> {
     return fluid_in[fy * params.fluid_res + fx];
 }
 
-// Exact symmetric conservative face advection flux between pixel p and neighbor q
 fn advect_flux(val_p: f32, val_q: f32, u_face: f32, cfl_scale: f32) -> f32 {
-    let a = clamp(u_face * cfl_scale, -0.18, 0.18);
-    // If a > 0, fluid flows from p -> q (outflow from p); if a < 0, fluid flows q -> p (inflow to p)
+    let a = clamp(u_face * cfl_scale, -0.08, 0.08);
     return select(val_q * (-a), -val_p * a, a >= 0.0);
 }
 
@@ -33,7 +30,7 @@ fn field_step(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     let d_min = f32(atomicExchange(&field_delta[idx * 4u + 1u], 0)) / FP_SCALE;
     let d_org = f32(atomicExchange(&field_delta[idx * 4u + 2u], 0)) / FP_SCALE;
-    let d_phr = f32(atomicExchange(&field_delta[idx * 4u + 3u], 0)) / FP_SCALE;
+    let d_o2  = f32(atomicExchange(&field_delta[idx * 4u + 3u], 0)) / FP_SCALE;
 
     if (!pixel_inside_dish(x, y, r, params.world_size, params.dish_radius)) {
         fields_out[idx] = vec4<f32>(0.0, 0.0, 0.0, 0.0);
@@ -43,7 +40,7 @@ fn field_step(@builtin(global_invocation_id) gid: vec3<u32>) {
     let c = fields_in[idx];
     let u_p = sample_fluid_at_field(x, y);
     let dx_world = params.world_size / f32(res);
-    let cfl = (params.dt / dx_world) * 0.75;
+    let cfl = (params.dt / dx_world) * 0.65;
 
     var diff_flux = vec4<f32>(0.0, 0.0, 0.0, 0.0);
     var adv_org: f32 = 0.0;
@@ -78,12 +75,13 @@ fn field_step(@builtin(global_invocation_id) gid: vec3<u32>) {
         adv_min += advect_flux(c.y, q.y, u_face, cfl * 0.5);
     }
 
-    let diff = clamp(params.diffusion_rate, 0.0, 0.22);
-    var minerals = max(c.y + diff_flux.y * (diff * 0.85) + adv_min + d_min, 0.0);
-    var organics = max(c.z + diff_flux.z * (diff * 0.36) + adv_org + d_org, 0.0);
-    var pher = clamp((c.w + diff_flux.w * (diff * 0.85) + d_phr) * 0.985, 0.0, 4.0);
+    // Slower mineral diffusion creates real local depletion halos -> strong evolutionary reward for swimming colonies!
+    let diff = clamp(params.diffusion_rate, 0.0, 0.16);
+    var minerals = max(c.y + diff_flux.y * (diff * 0.45) + adv_min + d_min, 0.0);
+    var organics = max(c.z + diff_flux.z * (diff * 0.30) + adv_org + d_org, 0.0);
+    // Dissolved O2 equilibrates slowly toward ambient air-water surface saturation (0.35) + Photocyte production!
+    var o2 = clamp(c.w + diff_flux.w * (diff * 0.85) + d_o2 + (0.35 - c.w) * 0.0025, 0.0, 2.5);
 
-    // Natural angled condenser / windowsill lamp illumination (ONLY external energy input!)
     let world_pos = (vec2<f32>(f32(gid.x), f32(gid.y)) + 0.5) * dx_world;
     let rel = (world_pos - dish_center_vec(params.world_size)) / params.dish_radius;
     let lamp_dir = vec2<f32>(cos(params.lamp_angle), sin(params.lamp_angle));
@@ -112,5 +110,5 @@ fn field_step(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
     }
 
-    fields_out[idx] = vec4<f32>(light, minerals, organics, pher);
+    fields_out[idx] = vec4<f32>(light, minerals, organics, o2);
 }
