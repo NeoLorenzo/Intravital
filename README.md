@@ -1,6 +1,6 @@
 # Primordial
 
-**GPU-accelerated 3D biophysical simulation of human red blood cells (erythrocytes) — featuring a pure still microscope slide (`10,000` live 3D cells) and a closed human double-loop circulatory system powered by a beating 4-chamber heart with one-way valves and real $\text{O}_2$ gas exchange.**
+**GPU-accelerated 3D biophysical simulation of human red blood cells (erythrocytes) and a true-scale `120 mm` anatomical 4-chamber human heart — running on exact real-time wall-clock timing (`0.1×` to `16×`) with seamless zoom from whole-organ hemodynamics straight down to individual `7.82 µm` 3D red blood cells.**
 
 Built in **Rust + `wgpu` (Vulkan / DX12 / Metal) + `egui`**.
 
@@ -10,42 +10,38 @@ Built in **Rust + `wgpu` (Vulkan / DX12 / Metal) + `egui`**.
 
 ## Two Modes
 
-### 1. Still Microscope Slide (`10,000` 3D RBCs + `8,192` Platelets)
-A pure static wet-mount blood slide (`800 × 500 × 16 µm`) tuned to modern erythrocyte biophysics:
-- **2-Pass Front-Surface + Beer–Lambert Optics:** Exact multi-layer hemoglobin light transmittance ($I = I_0 e^{-\sum \mu_i L_i}$, calibrated to `330 g/L` pale amber-rose single-disc extinction deepening to ruby where cells stack or turn edge-on) paired with a hardware `Depth32Float` front-surface DIC pass (zero X-ray ghosting).
-- **Adjustable Optical Focus Plane (`Z`):** Real microscope depth-of-field bokeh blur & Becke refractive line shift for cells above or below the focal plane (`Shift + Scroll` or Focus Z slider).
-- **Soft-Body Contact Indentation & Viscoelasticity:** Touching membranes flatten realistic elastic contact facets with `~150 ms` recovery, 4-mode ATP+thermal flickering (`10–50 nm`), natural human RDW/MCHC diversity + rare polychromatic reticulocytes, low-Reynolds (`Re ≈ 10⁻⁴`) squeeze-film lubrication, and physiologically calibrated `2–6 pN` (`~3 k_B T`) reversible Rouleaux stacking.
-- **3 Microscopy Optics Modes (`O`):** `Brightfield + DIC`, `Phase Contrast`, and `Darkfield`.
+### 1. True-Scale `120 mm` Anatomical Human Heart & Great Vessels (`24,000` Hemodynamic Flow Parcels + Seamless `7.82 µm` RBC Zoom)
+A real-scale anatomical frontal cross-section of a beating human heart driven by exact wall-clock timing (`72 BPM = 0.8333 s/beat` on a real stopwatch, adjustable `35–160 BPM` and `0.1×`–`16×` speed):
+- **Anatomical Wall Asymmetry & 3D Depth Layering:** `11 mm` thick Left Ventricular free wall, solid `9.5 mm` muscular interventricular septum, thin `4.5 mm` Right Ventricular wall, `3 mm` atria, contour-following striated myocardium, trabeculae carneae, and conical papillary muscles. The **Ascending Aorta**, **Aortic Arch**, and **3 Superior Branches** (Brachiocephalic, Left Common Carotid, Left Subclavian) pass cleanly in front of the **Pulmonary Trunk & Left/Right Pulmonary Arteries**, while the **Descending Thoracic Aorta** and **Inferior Vena Cava** pass behind the chambers.
+- **Exact Wiggers Cardiac Cycle & 4 Animated Valves:** `Atrial Systole (P)` → `Isovolumetric Contraction (S1 LUB)` → `Rapid / Reduced Ejection` → `Isovolumetric Relaxation (S2 DUB)` → `Rapid Passive Filling` → `Diastasis`, with tapered curved fibrous leaflets (**Tricuspid**, **Pulmonary**, **Mitral**, **Aortic**) and delicate fan-like **chordae tendineae** that open and shut in sync with LV/Aortic pressures (`122/80 mmHg`).
+- **Seamless Multi-Scale Zoom (`mm ↔ µm`):** Scroll deep into any heart chamber, valve, or great vessel and the continuous crimson blood flow cross-fades seamlessly into true-scale `7.82 µm` 3D biconcave red blood cells advected at the local vessel velocity.
 
-### 2. Human Double-Loop Circulatory System (`8,600` Flowing 3D RBCs)
-A closed planar pulmonary + systemic vascular circuit (`1,200 × 760 × 24 µm`) built for future plaque, clotting, and immune/viral simulations:
-- **Live Beating 4-Chamber Heart (`72 BPM`, adjustable `35–160 BPM`):** Muscular ventricles visibly contract during systole (36% of cycle) and relax during diastole (64%), synchronized with four **animated one-way leaflet valves** (Mitral, Aortic, Tricuspid, Pulmonary) that physically block backflow.
-- **Pulsatile Windkessel Flow & Parachute Squeezing:** Strong systolic pressure surges in the Aorta & Pulmonary Artery damp smoothly into steady capillary & venous return flow; RBCs elongate and cup into parachutes/slippers as they squeeze through narrow tissue and lung capillaries.
-- **Live Physiological $\text{O}_2$ Cycling:** Bright arterial scarlet blood (`~97% O₂`) pumped by the Left Heart unloads oxygen across the 3 systemic tissue capillary beds into deep venous burgundy (`~64% O₂`), returns via the Vena Cava to the Right Heart, and re-oxygenates back to bright scarlet across the 3 lung alveolar capillary beds.
+### 2. High-Performance Still Microscope Slide (`10,000` 3D RBCs + `8,192` Platelets)
+A static wet-mount human blood slide (`800 × 500 × 16 µm`) tuned to modern erythrocyte biophysics, optimized to **`~1.1 ms/frame (~900 FPS)`** at `1440×900` on an RTX 4070:
+- **Analytical + Tight-Slab 3D Evans–Fung Optics:** Single-evaluation closed-form transmittance for near-flat discs paired with tight oblate-ellipsoid Z-slab ray-marching for tilted/edge-on cells, Beer–Lambert hemoglobin absorption ($I = I_0 e^{-\sum \mu_i L_i}$), hardware `Depth32Float` front-surface DIC, and adjustable optical focus plane (`Focus Z`).
+- **Soft-Body Biophysics:** Elastic contact indentation with `~150 ms` recovery, 4-mode ATP+thermal membrane flickering (`10–50 nm`), natural RDW/MCHC diversity + rare reticulocytes, low-Reynolds lubrication, reversible Rouleaux stacking, and adjustable dissolved $\text{O}_2$ saturation.
+- **3 Microscopy Optics Modes (`O`):** `Brightfield + DIC`, `Phase Contrast`, and `Darkfield`.
 
 ### GPU Verification Captures (RTX 4070 · Vulkan)
 
-| Still Slide · 40× Brightfield (`0.24 ms/tick`) | Still Slide · 100× Close-Up (`Focus Plane + Soft Indentation`) |
+| `120 mm` Human Heart · Rapid Systolic Ejection (`0.12 ms/frame`) | `120 mm` Human Heart · Diastolic Filling & Valves Close-Up |
 |---|---|
-| ![40x Still Brightfield RBCs](docs/slide_field.png) | ![100x Close-Up 3D RBCs](docs/slide_closeup.png) |
+| ![120 mm Human Heart Systole](docs/heart_systole.png) | ![120 mm Human Heart Diastole & Valves](docs/heart_diastole.png) |
 
-| Still Slide · Phase Contrast | Circulatory System · Full Double Loop (`0.30 ms/tick`) |
+| Seamless Zoom Inside Ascending Aorta (`7.82 µm` True-Scale RBCs) | Still Microscope Slide · `10,000` 3D RBCs (`1.09 ms/frame`) |
 |---|---|
-| ![Phase Contrast RBCs](docs/slide_phase.png) | ![Double-Loop Human Circulatory System](docs/circ_full.png) |
-
-| Beating Heart & One-Way Valves | Tissue Capillaries (`O₂` Unloading & Parachutes) |
-|---|---|
-| ![Beating Heart & Valves](docs/circ_heart.png) | ![Tissue Capillaries](docs/circ_capillaries.png) |
+| ![Seamless Zoom Into Aortic RBCs](docs/heart_zoom_rbcs.png) | ![Still Microscope Slide 10,000 RBCs](docs/slide_field.png) |
 
 ---
 
 ## Controls
 
-- **`Tab` (or top HUD tabs):** Switch between **Microscope Slide** and **Circulatory System**.
-- **Scroll Wheel:** Zoom smoothly · **`Shift + Scroll`:** Adjust microscope focal plane (`Focus Z`).
-- **Left-Drag / Click:** Pan camera · click any RBC to inspect its diameter, 3D tilt, contact indentation, hemoglobin concentration, and $\text{O}_2$ saturation.
-- **Right-Drag:** Gentle micro-pipette push.
-- **Keys:** `O` cycle optics (`Brightfield` / `Phase` / `Darkfield`) · `1`–`4` jump views · `Space` pause/resume · `H` toggle HUD.
+- **`Tab` (or top HUD tabs):** Switch between **120 mm Human Heart** and **Microscope Slide**.
+- **Real-Time Speed Bar (`[` / `]` or HUD buttons):** `0.1×` · `0.25×` · `1× Real` · `2×` · `4×` · `8×` · `16×`.
+- **Scroll Wheel:** Zoom smoothly across 4 orders of magnitude (`mm ↔ µm`) · **`Shift + Scroll`:** Adjust microscope focal plane (`Focus Z` on Still Slide).
+- **Left-Drag / Click:** Pan camera · click any RBC on the Still Slide to inspect its diameter, 3D tilt, contact indentation, hemoglobin concentration, and $\text{O}_2$ saturation.
+- **Right-Drag (Still Slide):** Gentle micro-pipette push.
+- **Keys:** `1` Full view · `2` Chambers / 40× · `3` Valves / 100× · `4` Dive straight into `7.82 µm` RBCs inside the Ascending Aorta · `O` cycle optics · `Space` pause/resume · `H` toggle HUD.
 
 ---
 
@@ -55,10 +51,10 @@ A closed planar pulmonary + systemic vascular circuit (`1,200 × 760 × 24 µm`)
 cargo run --release
 ```
 
-Headless GPU benchmark + dual-mode PNG capture:
+Headless GPU benchmark, exact `72 BPM` timing check, and PNG capture:
 
 ```bash
-cargo run --release -- --bench 600 --capture docs
+cargo run --release -- --bench 2 --capture docs
 ```
 
 ## License

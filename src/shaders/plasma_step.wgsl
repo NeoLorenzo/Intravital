@@ -1,5 +1,4 @@
-// 8,192 Live 3D Platelets (~1.6 um) & Brownian Chylomicrons (~0.25 um)
-// Works cleanly on BOTH the Still Microscope Slide and inside the Double-Loop Human Circulatory System!
+// 6,144 Live 3D Platelets (~1.6 um) & Brownian Chylomicrons (~0.25 um) on the Still Microscope Slide!
 
 @group(0) @binding(0) var<uniform> params: SimParams;
 @group(0) @binding(1) var<storage, read_write> plasma: array<Plasma3D>;
@@ -10,24 +9,16 @@
 @compute @workgroup_size(256)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let pid = gid.x;
-    if (pid >= params.plasma_count) { return; }
+    if (pid >= params.plasma_count || params.sim_mode != 0u) { return; }
 
     var p = plasma[pid];
     let seed = pid * 747796405u + params.tick * 2891336453u + 37u;
     let br_xy = vec2<f32>(rand_signed(seed), rand_signed(seed ^ 0x9E3779B9u));
     let br_z = rand_signed(seed ^ 0x85EBCA6Bu);
 
-    let is_circ = params.sim_mode == 1u;
-    var u_f = vec2<f32>(0.0);
-    if (is_circ) {
-        let vasc = eval_vascular(p.pos.xy, params.heart_phase);
-        u_f = vasc.flow * (1.0 - vasc.valve_block * 0.9);
-    }
-
     let br_amp = select(34.0, 16.0, p.kind == 1u) * params.brownian_temp;
-    var vel = p.vel + ((u_f - p.vel) * 7.5 + br_xy * br_amp) * params.dt;
+    var vel = p.vel + (-p.vel * 7.5 + br_xy * br_amp) * params.dt;
 
-    // Bounce cleanly off nearby RBCs
     let gx0 = clamp(i32(floor((p.pos.x / params.world_w) * f32(GRID_W))), 0, i32(GRID_W) - 1);
     let gy0 = clamp(i32(floor((p.pos.y / params.world_h) * f32(GRID_H))), 0, i32(GRID_H) - 1);
 
@@ -55,27 +46,17 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
     }
 
-    let max_sp = select(65.0, 220.0, is_circ);
     let sp = length(vel);
-    if (sp > max_sp) { vel *= (max_sp / sp); }
+    if (sp > 65.0) { vel *= (65.0 / sp); }
 
     p.pos.x += vel.x * params.dt;
     p.pos.y += vel.y * params.dt;
     p.pos.z = clamp(p.pos.z + br_z * (4.0 * params.brownian_temp * params.dt), 0.6, params.world_depth - 0.6);
 
-    if (is_circ) {
-        let vp = eval_vascular(p.pos.xy, params.heart_phase);
-        if (vp.sdf > -1.0) {
-            let g = eval_vascular_grad(p.pos.xy, params.heart_phase);
-            p.pos.x -= g.x * (vp.sdf + 1.5);
-            p.pos.y -= g.y * (vp.sdf + 1.5);
-        }
-    } else {
-        if (p.pos.x < 1.5) { p.pos.x = 1.5; vel.x = abs(vel.x); }
-        else if (p.pos.x > params.world_w - 1.5) { p.pos.x = params.world_w - 1.5; vel.x = -abs(vel.x); }
-        if (p.pos.y < 1.5) { p.pos.y = 1.5; vel.y = abs(vel.y); }
-        else if (p.pos.y > params.world_h - 1.5) { p.pos.y = params.world_h - 1.5; vel.y = -abs(vel.y); }
-    }
+    if (p.pos.x < 1.5) { p.pos.x = 1.5; vel.x = abs(vel.x); }
+    else if (p.pos.x > params.world_w - 1.5) { p.pos.x = params.world_w - 1.5; vel.x = -abs(vel.x); }
+    if (p.pos.y < 1.5) { p.pos.y = 1.5; vel.y = abs(vel.y); }
+    else if (p.pos.y > params.world_h - 1.5) { p.pos.y = params.world_h - 1.5; vel.y = -abs(vel.y); }
 
     p.vel = vel;
     p.phase += params.dt * 2.5;
