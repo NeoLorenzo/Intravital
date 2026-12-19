@@ -1,6 +1,6 @@
 # Primordial
 
-**GPU-accelerated 3D wet-mount microscope slide simulation of 10,000 live interacting human red blood cells (erythrocytes) — continuously zoomable from the entire coverslip chamber (`800 × 500 µm`) straight inside any single cell's `5.5 nm` hemoglobin interior.**
+**GPU-accelerated 3D biophysical simulation of human red blood cells (erythrocytes) — featuring a pure still microscope slide (`10,000` live 3D cells) and a closed human double-loop circulatory system powered by a beating 4-chamber heart with one-way valves and real $\text{O}_2$ gas exchange.**
 
 Built in **Rust + `wgpu` (Vulkan / DX12 / Metal) + `egui`**.
 
@@ -8,51 +8,54 @@ Built in **Rust + `wgpu` (Vulkan / DX12 / Metal) + `egui`**.
 
 ---
 
-## Live 3D Wet-Mount Blood Slide (Zero Fake Tiling)
+## Two Modes
 
-Every single one of the **`10,000` human red blood cells** (`7.82 µm` diameter, `2.52 µm` thick) and **`8,192` platelets & chylomicrons** inside the `800 × 500 × 16 µm` glass slide/coverslip chamber is an independent, physically simulated 3D body on the GPU:
+### 1. Still Microscope Slide (`10,000` 3D RBCs + `8,192` Platelets)
+A pure static wet-mount blood slide (`800 × 500 × 16 µm`) tuned to modern erythrocyte biophysics:
+- **2-Pass Front-Surface + Beer–Lambert Optics:** Exact multi-layer hemoglobin light transmittance ($I = I_0 e^{-\sum \mu_i L_i}$, calibrated to `330 g/L` pale amber-rose single-disc extinction deepening to ruby where cells stack or turn edge-on) paired with a hardware `Depth32Float` front-surface DIC pass (zero X-ray ghosting).
+- **Adjustable Optical Focus Plane (`Z`):** Real microscope depth-of-field bokeh blur & Becke refractive line shift for cells above or below the focal plane (`Shift + Scroll` or Focus Z slider).
+- **Soft-Body Contact Indentation & Viscoelasticity:** Touching membranes flatten realistic elastic contact facets with `~150 ms` recovery, 4-mode ATP+thermal flickering (`10–50 nm`), natural human RDW/MCHC diversity + rare polychromatic reticulocytes, low-Reynolds (`Re ≈ 10⁻⁴`) squeeze-film lubrication, and physiologically calibrated `2–6 pN` (`~3 k_B T`) reversible Rouleaux stacking.
+- **3 Microscopy Optics Modes (`O`):** `Brightfield + DIC`, `Phase Contrast`, and `Darkfield`.
 
-- **Exact 3D Anisotropic Biconcave-Disc Physics:** Edge-to-edge contacts collide at `7.82 µm`, face-to-face contacts nest at `2.52 µm`, and off-axis collisions transfer real 3D rotational torque so cells genuinely bump, tip, roll, and tumble in 3D space.
-- **True 3D Coin-Stack Rouleaux:** Fibrinogen bridging aligns disc normals parallel and nests flat faces together into sinuous, flexible 3D poker-chip stacks that bend and break apart under shear.
-- **2-Way Coupled Plasma Hydrodynamics (`160 × 100` Navier–Stokes):** Moving RBCs inject momentum wakes back into the plasma, while Poiseuille depth shear drives 3D Jeffery-orbit tumbling and parachute cupping. Switch anytime between **Wet-Mount Drift**, **Still (Brownian only)**, and **Capillary Flow**.
-- **3D Ray-Marched Evans–Fung + Multi-Layer Beer–Lambert Optics:** Every RBC evaluates its exact 3D biconcave optical path length (`0.81 µm` central pallor dimple → `2.56 µm` torus rim → `~7 µm` edge-on dumbbell) with true multi-layer spectral light transmittance ($I = I_0 e^{-\sum \mu_i L_i}$). Switch live between **Brightfield + DIC**, **Phase Contrast**, and **Darkfield** optics.
-- **Seamless Zoom Straight Inside Any RBC (`5.5 nm` Hemoglobin):** Keep scrolling into any cell (or press `4`) to cross-fade smoothly into a literal **1:1 `330 mg/mL` (`270M Hb/RBC`) `400 × 400 × 25 nm` GPU molecular box** simulating **`12,000` real `5.5 nm` $\alpha_2\beta_2$ hemoglobin tetramers** + **`1,600` `1.2 nm` ATP shuttles** + `70 nm` spectrin–actin meshwork.
-- **Live Pathophysiology:** Cooperative Hill $\text{O}_2$ curve (arterial scarlet ↔ venous burgundy), Van 't Hoff osmotic swelling & hemolysis into ghost shells (`Hypotonic Burst`), hypertonic echinocyte crenation (`Hypertonic`), and deoxy-HbS crescent sickling + nanoscale fiber crystallization (`Sickle Crisis`).
+### 2. Human Double-Loop Circulatory System (`8,600` Flowing 3D RBCs)
+A closed planar pulmonary + systemic vascular circuit (`1,200 × 760 × 24 µm`) built for future plaque, clotting, and immune/viral simulations:
+- **Live Beating 4-Chamber Heart (`72 BPM`, adjustable `35–160 BPM`):** Muscular ventricles visibly contract during systole (36% of cycle) and relax during diastole (64%), synchronized with four **animated one-way leaflet valves** (Mitral, Aortic, Tricuspid, Pulmonary) that physically block backflow.
+- **Pulsatile Windkessel Flow & Parachute Squeezing:** Strong systolic pressure surges in the Aorta & Pulmonary Artery damp smoothly into steady capillary & venous return flow; RBCs elongate and cup into parachutes/slippers as they squeeze through narrow tissue and lung capillaries.
+- **Live Physiological $\text{O}_2$ Cycling:** Bright arterial scarlet blood (`~97% O₂`) pumped by the Left Heart unloads oxygen across the 3 systemic tissue capillary beds into deep venous burgundy (`~64% O₂`), returns via the Vena Cava to the Right Heart, and re-oxygenates back to bright scarlet across the 3 lung alveolar capillary beds.
 
-### GPU Verification Renders (RTX 4070 · Vulkan · `0.240 ms/tick` · `4,166 ticks/sec`)
+### GPU Verification Captures (RTX 4070 · Vulkan)
 
-| 40× Live Wet-Mount Field (`Brightfield + DIC`) | 100× Close-Up (`3D Rouleaux Coins & Dumbbells`) |
+| Still Slide · 40× Brightfield (`0.24 ms/tick`) | Still Slide · 100× Close-Up (`Focus Plane + Soft Indentation`) |
 |---|---|
-| ![40x Live Wet-Mount Blood Slide](docs/slide_field.png) | ![100x Close-Up 3D Rouleaux](docs/slide_closeup.png) |
+| ![40x Still Brightfield RBCs](docs/slide_field.png) | ![100x Close-Up 3D RBCs](docs/slide_closeup.png) |
 
-| Phase Contrast Microscopy | Darkfield Live-Blood Microscopy |
+| Still Slide · Phase Contrast | Circulatory System · Full Double Loop (`0.30 ms/tick`) |
 |---|---|
-| ![Phase Contrast Blood Slide](docs/slide_phase.png) | ![Darkfield Blood Slide](docs/slide_darkfield.png) |
+| ![Phase Contrast RBCs](docs/slide_phase.png) | ![Double-Loop Human Circulatory System](docs/circ_full.png) |
 
-| 10× Full Coverslip Slide (`10,000` Unique RBCs) | Inside Any RBC (`1:1 330 mg/mL 5.5 nm Hemoglobin`) |
+| Beating Heart & One-Way Valves | Tissue Capillaries (`O₂` Unloading & Parachutes) |
 |---|---|
-| ![Full 800x500 um Slide with 10,000 RBCs](docs/slide_full.png) | ![Inside RBC 5.5nm Hemoglobin](docs/nano.png) |
+| ![Beating Heart & Valves](docs/circ_heart.png) | ![Tissue Capillaries](docs/circ_capillaries.png) |
 
 ---
 
 ## Controls
 
-- **Scroll Wheel:** Continuous zoom from full coverslip slide (`800 µm`) → live cells (`7.82 µm`) → inside any RBC (`5.5 nm`), anchored under the cursor.
-- **Left-Drag / Click:** Pan anywhere on the slide; click any RBC to inspect its 3D tilt, Z-depth, contacts, hemoglobin load (`~270M`), $\text{O}_2$ saturation, and integrity.
-- **Right-Drag:** Micro-pipette tool (`Push/Stir`, `Hypoxic Drop`, or `Hypotonic Burst` wave).
-- **Keys:** `1`–`4` magnification presets · `O` cycle optics (`Brightfield` / `Phase Contrast` / `Darkfield`) · `Space` pause/resume · `H` toggle HUD.
+- **`Tab` (or top HUD tabs):** Switch between **Microscope Slide** and **Circulatory System**.
+- **Scroll Wheel:** Zoom smoothly · **`Shift + Scroll`:** Adjust microscope focal plane (`Focus Z`).
+- **Left-Drag / Click:** Pan camera · click any RBC to inspect its diameter, 3D tilt, contact indentation, hemoglobin concentration, and $\text{O}_2$ saturation.
+- **Right-Drag:** Gentle micro-pipette push.
+- **Keys:** `O` cycle optics (`Brightfield` / `Phase` / `Darkfield`) · `1`–`4` jump views · `Space` pause/resume · `H` toggle HUD.
 
 ---
 
 ## Build & Run
 
-Requires [Rust](https://rustup.rs/) and a Vulkan / DX12 / Metal GPU.
-
 ```bash
 cargo run --release
 ```
 
-Headless GPU benchmark + multi-view PNG capture:
+Headless GPU benchmark + dual-mode PNG capture:
 
 ```bash
 cargo run --release -- --bench 600 --capture docs

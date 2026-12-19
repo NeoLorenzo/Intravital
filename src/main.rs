@@ -7,6 +7,7 @@ use app::build_camera_uniforms;
 use renderer::SlideRenderer;
 use sim::Simulation;
 use std::time::Instant;
+use types::*;
 
 fn run_headless(ticks: u32, capture_dir: Option<String>) {
     let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
@@ -39,96 +40,90 @@ fn run_headless(ticks: u32, capture_dir: Option<String>) {
     ))
     .expect("Failed to create GPU device");
 
-    let mut sim = Simulation::new(&device, &queue, 2026_0612);
+    let w = 1440u32;
+    let h = 900u32;
 
+    // 1. Verify MODE 0: PURE STILL MICROSCOPE SLIDE (10,000 realistic 3D RBCs)
+    let mut sim = Simulation::new(&device, &queue, 2026_0701, SimMode::StillSlide);
     let t0 = Instant::now();
     sim.step_batch(&device, &queue, ticks);
     device.poll(wgpu::Maintain::Wait);
-    let elapsed = t0.elapsed().as_secs_f64();
-    let stats = sim.read_stats(&device, &queue);
+    let dt_slide = t0.elapsed().as_secs_f64();
+    let st_slide = sim.read_stats(&device, &queue);
 
     println!(
-        "Ran {ticks} ticks (10,000 3D RBCs + 8,192 platelets + 13,600 nano mols) in {:.3}s ({:.3} ms/tick | {:.0} ticks/sec)",
-        elapsed,
-        (elapsed * 1000.0) / ticks.max(1) as f64,
-        ticks as f64 / elapsed.max(1e-6)
+        "[Still Slide] {ticks} ticks (10,000 3D RBCs) in {:.3}s ({:.3} ms/tick | {:.0} ticks/sec)",
+        dt_slide,
+        (dt_slide * 1000.0) / ticks.max(1) as f64,
+        ticks as f64 / dt_slide.max(1e-6)
     );
     println!(
-        "Live Wet-Mount Slide: intact={} burst={} rouleaux={} edge_on={} contacts/cell={:.2} avg_spd={:.1} um/s O2={:.1}%",
-        stats.intact_rbcs,
-        stats.hemolyzed_rbcs,
-        stats.rouleaux_rbcs,
-        stats.edge_on_rbcs,
-        stats.mean_contacts,
-        stats.mean_speed_um_s,
-        stats.mean_o2_pct
+        "  intact={} rouleaux={} ({:.1}%) edge_on={} indented={} contacts/cell={:.2} O2={:.1}%",
+        st_slide.intact_rbcs,
+        st_slide.rouleaux_rbcs,
+        (st_slide.rouleaux_rbcs as f32 / st_slide.intact_rbcs.max(1) as f32) * 100.0,
+        st_slide.edge_on_rbcs,
+        st_slide.indented_rbcs,
+        st_slide.mean_contacts,
+        st_slide.mean_o2_pct
     );
 
-    if let Some(dir) = capture_dir {
-        let w = 1440u32;
-        let h = 900u32;
-        let mut renderer = SlideRenderer::new(&device, &sim, wgpu::TextureFormat::Rgba8Unorm, w, h);
+    let mut renderer = SlideRenderer::new(&device, &sim, wgpu::TextureFormat::Rgba8Unorm, w, h);
 
-        // 1. 40x Live Wet-Mount Field (~145 um FOV, Brightfield + DIC) — teeming 3D RBCs, Rouleaux stacks, dumbbells & platelets!
-        let cam_field = build_camera_uniforms(400.0, 250.0, 10.0, w as f32, h as f32, &sim.params, &stats, 0);
-        let p_field = format!("{dir}/slide_field.png");
-        renderer.render_to_png(&device, &queue, &sim, &cam_field, w, h, &p_field).expect("render field");
-        println!("Saved {p_field}");
+    if let Some(ref dir) = capture_dir {
+        let cam_field = build_camera_uniforms(400.0, 250.0, 10.5, 8.0, w as f32, h as f32, &sim.params, 0);
+        renderer.render_to_png(&device, &queue, &sim, &cam_field, w, h, &format!("{dir}/slide_field.png")).expect("slide_field");
+        println!("Saved {dir}/slide_field.png");
 
-        // 2. 100x Oil-Immersion Close-Up (~56 um FOV, Brightfield + DIC) — crystal-clear 3D biconcave optical thickness & Rouleaux coins!
-        let cam_close = build_camera_uniforms(400.0, 250.0, 26.0, w as f32, h as f32, &sim.params, &stats, 0);
-        let p_close = format!("{dir}/slide_closeup.png");
-        renderer.render_to_png(&device, &queue, &sim, &cam_close, w, h, &p_close).expect("render closeup");
-        println!("Saved {p_close}");
+        let cam_close = build_camera_uniforms(400.0, 250.0, 26.0, 8.0, w as f32, h as f32, &sim.params, 0);
+        renderer.render_to_png(&device, &queue, &sim, &cam_close, w, h, &format!("{dir}/slide_closeup.png")).expect("slide_closeup");
+        println!("Saved {dir}/slide_closeup.png");
 
-        // 3. 10x Full Glass Coverslip Slide (~860 um FOV) — ALL 10,000 unique interacting RBCs + coverslip bevel edges!
-        let cam_full = build_camera_uniforms(400.0, 250.0, 1.62, w as f32, h as f32, &sim.params, &stats, 0);
-        let p_full = format!("{dir}/slide_full.png");
-        renderer.render_to_png(&device, &queue, &sim, &cam_full, w, h, &p_full).expect("render full");
-        println!("Saved {p_full}");
-
-        // 4. Phase Contrast + Darkfield optics views of the exact same live field!
-        let cam_phase = build_camera_uniforms(400.0, 250.0, 12.0, w as f32, h as f32, &sim.params, &stats, 1);
-        let p_phase = format!("{dir}/slide_phase.png");
-        renderer.render_to_png(&device, &queue, &sim, &cam_phase, w, h, &p_phase).expect("render phase");
-        println!("Saved {p_phase}");
-
-        let cam_dark = build_camera_uniforms(400.0, 250.0, 12.0, w as f32, h as f32, &sim.params, &stats, 2);
-        let p_dark = format!("{dir}/slide_darkfield.png");
-        renderer.render_to_png(&device, &queue, &sim, &cam_dark, w, h, &p_dark).expect("render darkfield");
-        println!("Saved {p_dark}");
-
-        // 5. Zoom Straight Inside an Intact RBC (5.5 nm 1:1 330 mg/mL Hemoglobin Tetramers)
-        let rbc_pos = sim
-            .find_nearest_intact_rbc(&device, &queue, [400.0, 250.0], 80.0, true)
-            .map(|(p, _, _)| p)
-            .unwrap_or([400.0, 250.0]);
-        let cam_nano = build_camera_uniforms(rbc_pos[0], rbc_pos[1], 6_200.0, w as f32, h as f32, &sim.params, &stats, 0);
-        let p_nano = format!("{dir}/nano.png");
-        renderer.render_to_png(&device, &queue, &sim, &cam_nano, w, h, &p_nano).expect("render nano");
-        println!("Saved {p_nano} (inside RBC at [{:.1}, {:.1}] um)", rbc_pos[0], rbc_pos[1]);
+        let cam_phase = build_camera_uniforms(400.0, 250.0, 12.0, 8.0, w as f32, h as f32, &sim.params, 1);
+        renderer.render_to_png(&device, &queue, &sim, &cam_phase, w, h, &format!("{dir}/slide_phase.png")).expect("slide_phase");
+        println!("Saved {dir}/slide_phase.png");
     }
 
-    // Biophysical Perturbation Probes (Sickle Crisis & Hypotonic Hemolysis)
-    sim.params.sickle_mutation = 1.0;
-    sim.params.slide_oxygen = 0.14;
-    sim.params.nano_o2 = 0.14;
-    sim.params.nano_sickle = 1.0;
-    sim.step_batch(&device, &queue, 250);
-    let s_sickle = sim.read_stats(&device, &queue);
+    // 2. Verify MODE 1: HUMAN DOUBLE-LOOP CIRCULATORY SYSTEM (Beating Heart + Valves + Lungs + Tissue!)
+    sim.set_mode_and_reset(&device, &queue, SimMode::Circulatory, 2026_0702);
+    let t1 = Instant::now();
+    sim.step_batch(&device, &queue, ticks);
+    device.poll(wgpu::Maintain::Wait);
+    let dt_circ = t1.elapsed().as_secs_f64();
+    let st_circ = sim.read_stats(&device, &queue);
+
     println!(
-        "Probe Sickle Crisis (HbS=1.0, O2=0.14): sickled_rbcs={} nano_HbS_poly={:.1}% O2={:.1}%",
-        s_sickle.sickled_rbcs, s_sickle.nano_poly_pct, s_sickle.mean_o2_pct
+        "[Circulatory] {ticks} ticks (5,600 3D RBCs, 72 BPM Heart) in {:.3}s ({:.3} ms/tick | {:.0} ticks/sec)",
+        dt_circ,
+        (dt_circ * 1000.0) / ticks.max(1) as f64,
+        ticks as f64 / dt_circ.max(1e-6)
+    );
+    println!(
+        "  intact={} arterial(O2+)={} venous(O2-)={} avg_flow={:.1} um/s indented={} mean_O2={:.1}%",
+        st_circ.intact_rbcs,
+        st_circ.arterial_rbcs,
+        st_circ.venous_rbcs,
+        st_circ.mean_speed_um_s,
+        st_circ.indented_rbcs,
+        st_circ.mean_o2_pct
     );
 
-    sim.reset(&device, &queue, 2026_0613);
-    sim.params.tonicity = 0.50;
-    sim.step_batch(&device, &queue, 250);
-    let s_hypo = sim.read_stats(&device, &queue);
-    println!(
-        "Probe Hypotonic Burst (tonicity=0.50): intact={} hemolyzed={}",
-        s_hypo.intact_rbcs, s_hypo.hemolyzed_rbcs
-    );
+    if let Some(ref dir) = capture_dir {
+        // Full double-loop circulatory system overview
+        let cam_full = build_camera_uniforms(600.0, 380.0, 1.12, 12.0, w as f32, h as f32, &sim.params, 0);
+        renderer.render_to_png(&device, &queue, &sim, &cam_full, w, h, &format!("{dir}/circ_full.png")).expect("circ_full");
+        println!("Saved {dir}/circ_full.png");
+
+        // Close-up of the Beating Heart + Animated One-Way Valves!
+        let cam_heart = build_camera_uniforms(600.0, 380.0, 4.2, 12.0, w as f32, h as f32, &sim.params, 0);
+        renderer.render_to_png(&device, &queue, &sim, &cam_heart, w, h, &format!("{dir}/circ_heart.png")).expect("circ_heart");
+        println!("Saved {dir}/circ_heart.png");
+
+        // Close-up of Tissue Capillaries (O2 unloading: arterial scarlet -> venous burgundy!)
+        let cam_tiss = build_camera_uniforms(1015.0, 380.0, 4.8, 12.0, w as f32, h as f32, &sim.params, 0);
+        renderer.render_to_png(&device, &queue, &sim, &cam_tiss, w, h, &format!("{dir}/circ_capillaries.png")).expect("circ_capillaries");
+        println!("Saved {dir}/circ_capillaries.png");
+    }
 }
 
 fn main() {

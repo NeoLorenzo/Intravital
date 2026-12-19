@@ -5,70 +5,51 @@ use std::sync::Arc;
 use std::time::Instant;
 use winit::application::ApplicationHandler;
 use winit::dpi::PhysicalSize;
-use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
+use winit::event::{ElementState, Modifiers, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Window, WindowAttributes, WindowId};
-
-#[inline]
-pub fn smoothstep_f64(e0: f64, e1: f64, x: f64) -> f64 {
-    let t = ((x - e0) / (e1 - e0)).clamp(0.0, 1.0);
-    t * t * (3.0 - 2.0 * t)
-}
 
 pub fn build_camera_uniforms(
     cam_x_um: f64,
     cam_y_um: f64,
     px_per_um: f64,
+    focus_z_um: f32,
     viewport_w: f32,
     viewport_h: f32,
     params: &SimParams,
-    stats: &SimStats,
     optics_mode: u32,
 ) -> CameraUniforms {
-    let nano_box = NANO_BOX_NM as f64;
-    let nano_local_x = (cam_x_um * 1000.0).rem_euclid(nano_box) as f32;
-    let nano_local_y = (cam_y_um * 1000.0).rem_euclid(nano_box) as f32;
-
-    // Seamless cross-fade inside RBC interior when zooming from 7.82 um cellular scale -> 5.5 nm hemoglobin!
-    let nano_blend = smoothstep_f64(95.0, 240.0, px_per_um) as f32;
-
-    let total_cells = (stats.intact_rbcs + stats.hemolyzed_rbcs).max(1) as f32;
-    let hemolysis_frac = (stats.hemolyzed_rbcs as f32 / total_cells).clamp(0.0, 1.0);
+    // Optical depth-of-field scales naturally with objective magnification (40x-100x has ~2 um DOF; 10x overview is deep-focus!)
+    let dof_strength = ((px_per_um - 3.5) / 14.0).clamp(0.0, 1.0) as f32;
 
     CameraUniforms {
-        slide_cam_um: [cam_x_um as f32, cam_y_um as f32],
+        cam_um: [cam_x_um as f32, cam_y_um as f32],
         viewport: [viewport_w.max(1.0), viewport_h.max(1.0)],
-        nano_cam_local_nm: [nano_local_x, nano_local_y],
-        slide_size_um: [SLIDE_W_UM, SLIDE_H_UM],
+        world_size_um: [params.world_w, params.world_h],
+        world_depth_um: params.world_depth,
         px_per_um: px_per_um as f32,
-        nano_blend,
+        focus_z_um,
+        dof_strength,
         time: params.time,
         optics_mode,
-        slide_oxygen: params.slide_oxygen,
-        hemolysis_frac,
-        tonicity: params.tonicity,
+        sim_mode: params.sim_mode,
+        heart_phase: params.heart_phase,
+        ambient_o2: params.ambient_o2,
         selected_rbc: params.selected_rbc,
-        nano_box_nm: NANO_BOX_NM,
         brush_pos_x: params.brush_pos_um[0],
         brush_pos_y: params.brush_pos_um[1],
         brush_rad_um: params.brush_rad_um,
         brush_mode: params.brush_mode,
-        _p0: 0,
-        _p1: 0,
-        _p2: 0,
+        _p0: 0.0,
+        _p1: 0.0,
+        _p2: 0.0,
+        _p3: 0.0,
     }
 }
 
 fn compute_scale_bar(px_per_um: f64) -> (f32, String) {
     const CANDIDATES_UM: &[(f64, &str)] = &[
-        (0.01, "10 nm"),
-        (0.02, "20 nm"),
-        (0.05, "50 nm"),
-        (0.1, "100 nm"),
-        (0.2, "200 nm"),
-        (0.5, "500 nm"),
-        (1.0, "1 µm"),
         (2.0, "2 µm"),
         (5.0, "5 µm"),
         (10.0, "10 µm"),
@@ -94,7 +75,7 @@ fn compute_scale_bar(px_per_um: f64) -> (f32, String) {
         }
     }
     if best_err.is_infinite() {
-        let (len_um, label) = if px_per_um > 100.0 { CANDIDATES_UM[0] } else { *CANDIDATES_UM.last().unwrap() };
+        let (len_um, label) = if px_per_um > 25.0 { CANDIDATES_UM[0] } else { *CANDIDATES_UM.last().unwrap() };
         best_px = (len_um * px_per_um).clamp(40.0, 260.0);
         best_label = label;
     }
@@ -115,9 +96,11 @@ struct GpuState {
     egui_state: egui_winit::State,
     egui_renderer: egui_wgpu::Renderer,
 
+    mode: SimMode,
     cam_x_um: f64,
     cam_y_um: f64,
     px_per_um: f64,
+    focus_z_um: f32,
     target_cam_x_um: f64,
     target_cam_y_um: f64,
     target_px_per_um: f64,
@@ -127,8 +110,8 @@ struct GpuState {
     paused: bool,
     steps_per_frame: u32,
     hud_visible: bool,
-    right_tool: u32, // 1 = pipette push/stir, 2 = hypoxic drop, 3 = hypotonic burst
 
+    modifiers: Modifiers,
     dragging_left: bool,
     dragging_right: bool,
     drag_moved: bool,
@@ -195,7 +178,8 @@ impl GpuState {
         };
         surface.configure(&device, &config);
 
-        let sim = Simulation::new(&device, &queue, 2026_0612);
+        let mode = SimMode::StillSlide;
+        let sim = Simulation::new(&device, &queue, 2026_0701, mode);
         let renderer = SlideRenderer::new(&device, &sim, format, config.width, config.height);
         let stats = sim.read_stats(&device, &queue);
 
@@ -210,8 +194,7 @@ impl GpuState {
         );
         let egui_renderer = egui_wgpu::Renderer::new(&device, format, None, 1, false);
 
-        // Open IMMEDIATELY on a rich ~145 um live wet-mount microscope field teeming with interacting 3D RBCs!
-        let init_px_per_um = (config.width as f64) / 145.0;
+        let init_px_per_um = (config.width as f64) / 140.0;
 
         Self {
             window,
@@ -224,9 +207,11 @@ impl GpuState {
             egui_ctx,
             egui_state,
             egui_renderer,
+            mode,
             cam_x_um: SLIDE_W_UM as f64 * 0.5,
             cam_y_um: SLIDE_H_UM as f64 * 0.5,
             px_per_um: init_px_per_um,
+            focus_z_um: SLIDE_DEPTH_UM * 0.5,
             target_cam_x_um: SLIDE_W_UM as f64 * 0.5,
             target_cam_y_um: SLIDE_H_UM as f64 * 0.5,
             target_px_per_um: init_px_per_um,
@@ -235,7 +220,7 @@ impl GpuState {
             paused: false,
             steps_per_frame: 2,
             hud_visible: true,
-            right_tool: 1,
+            modifiers: Modifiers::default(),
             dragging_left: false,
             dragging_right: false,
             drag_moved: false,
@@ -251,33 +236,42 @@ impl GpuState {
         }
     }
 
-    fn fit_slide_px_per_um(&self) -> f64 {
-        let sx = (self.config.width as f64 * 0.90) / SLIDE_W_UM as f64;
-        let sy = (self.config.height as f64 * 0.90) / SLIDE_H_UM as f64;
+    fn fit_world_px_per_um(&self) -> f64 {
+        let sx = (self.config.width as f64 * 0.92) / self.sim.params.world_w as f64;
+        let sy = (self.config.height as f64 * 0.92) / self.sim.params.world_h as f64;
         sx.min(sy)
+    }
+
+    fn switch_mode(&mut self, new_mode: SimMode) {
+        if self.mode == new_mode {
+            return;
+        }
+        self.mode = new_mode;
+        self.inspected_rbc = None;
+        self.sim.set_mode_and_reset(&self.device, &self.queue, new_mode, self.sim.seed.wrapping_add(7));
+        self.stats = self.sim.read_stats(&self.device, &self.queue);
+        self.focus_z_um = self.sim.params.world_depth * 0.5;
+        self.smooth_teleport = false;
+
+        match new_mode {
+            SimMode::StillSlide => {
+                self.cam_x_um = SLIDE_W_UM as f64 * 0.5;
+                self.cam_y_um = SLIDE_H_UM as f64 * 0.5;
+                self.px_per_um = (self.config.width as f64) / 140.0;
+            }
+            SimMode::Circulatory => {
+                self.cam_x_um = CIRC_W_UM as f64 * 0.5;
+                self.cam_y_um = CIRC_H_UM as f64 * 0.5;
+                self.px_per_um = self.fit_world_px_per_um();
+            }
+        }
     }
 
     fn teleport_to(&mut self, x_um: f64, y_um: f64, px_per_um: f64) {
         self.target_cam_x_um = x_um;
         self.target_cam_y_um = y_um;
-        self.target_px_per_um = px_per_um.clamp(0.85, 14_000.0);
+        self.target_px_per_um = px_per_um.clamp(0.75, 55.0);
         self.smooth_teleport = true;
-    }
-
-    fn teleport_inside_rbc(&mut self) {
-        let probe = [
-            self.cam_x_um.clamp(20.0, SLIDE_W_UM as f64 - 20.0),
-            self.cam_y_um.clamp(20.0, SLIDE_H_UM as f64 - 20.0),
-        ];
-        if let Some((pos, id, cell)) = self
-            .sim
-            .find_nearest_intact_rbc(&self.device, &self.queue, probe, 80.0, true)
-            .or_else(|| self.sim.find_nearest_intact_rbc(&self.device, &self.queue, probe, 120.0, false))
-        {
-            self.sim.params.selected_rbc = id;
-            self.inspected_rbc = Some(cell);
-            self.teleport_to(pos[0], pos[1], 5_600.0);
-        }
     }
 
     fn screen_to_world_um(&self, sx: f64, sy: f64) -> [f64; 2] {
@@ -294,57 +288,6 @@ impl GpuState {
             self.config.width = size.width;
             self.config.height = size.height;
             self.surface.configure(&self.device, &self.config);
-        }
-    }
-
-    fn apply_preset(&mut self, preset: &str) {
-        match preset {
-            "healthy" => {
-                self.sim.params.tonicity = 1.0;
-                self.sim.params.slide_oxygen = 0.90;
-                self.sim.params.sickle_mutation = 0.0;
-                self.sim.params.spectrin_scale = 1.0;
-                self.sim.params.fibrinogen = 0.95;
-                self.sim.params.atp_supply = 1.0;
-                self.sim.params.flow_mode = 0;
-                self.sim.params.flow_speed = 14.0;
-            }
-            "rouleaux" => {
-                self.sim.params.tonicity = 1.0;
-                self.sim.params.slide_oxygen = 0.86;
-                self.sim.params.sickle_mutation = 0.0;
-                self.sim.params.fibrinogen = 2.05;
-                self.sim.params.flow_mode = 0;
-                self.sim.params.flow_speed = 8.0;
-            }
-            "capillary" => {
-                self.sim.params.tonicity = 1.0;
-                self.sim.params.slide_oxygen = 0.92;
-                self.sim.params.sickle_mutation = 0.0;
-                self.sim.params.fibrinogen = 0.55;
-                self.sim.params.flow_mode = 2;
-                self.sim.params.flow_speed = 24.0;
-            }
-            "sickle" => {
-                self.sim.params.tonicity = 1.0;
-                self.sim.params.slide_oxygen = 0.14;
-                self.sim.params.sickle_mutation = 1.0;
-                self.sim.params.fibrinogen = 0.35;
-                self.sim.params.flow_mode = 0;
-            }
-            "hypotonic" => {
-                self.sim.params.tonicity = 0.52;
-                self.sim.params.slide_oxygen = 0.90;
-                self.sim.params.sickle_mutation = 0.0;
-                self.sim.params.fibrinogen = 0.20;
-            }
-            "hypertonic" => {
-                self.sim.params.tonicity = 1.58;
-                self.sim.params.slide_oxygen = 0.90;
-                self.sim.params.sickle_mutation = 0.0;
-                self.sim.params.fibrinogen = 0.25;
-            }
-            _ => {}
         }
     }
 
@@ -367,28 +310,15 @@ impl GpuState {
             }
         }
 
-        // Follow selected RBC gently if zoomed straight into nanoscale inside it!
-        if let Some(c) = self.inspected_rbc {
-            self.sim.params.nano_o2 = c.physio[0];
-            self.sim.params.nano_sickle = self.sim.params.sickle_mutation * c.traits[1];
-            if self.px_per_um > 250.0 && !self.dragging_left && !self.smooth_teleport {
-                self.cam_x_um = c.pos_r[0] as f64;
-                self.cam_y_um = c.pos_r[1] as f64;
-            }
-        } else {
-            self.sim.params.nano_o2 = self.sim.params.slide_oxygen;
-            self.sim.params.nano_sickle = self.sim.params.sickle_mutation;
-        }
-
         if self.dragging_right {
             let w = self.screen_to_world_um(self.cursor_pos[0], self.cursor_pos[1]);
             let vx = ((w[0] - self.last_brush_world[0]) * 14.0).clamp(-90.0, 90.0) as f32;
             let vy = ((w[1] - self.last_brush_world[1]) * 14.0).clamp(-90.0, 90.0) as f32;
             self.last_brush_world = w;
-            self.sim.params.brush_mode = self.right_tool;
+            self.sim.params.brush_mode = 1;
             self.sim.params.brush_pos_um = [w[0] as f32, w[1] as f32];
             self.sim.params.brush_vel_um = [vx, vy];
-            self.sim.params.brush_rad_um = (64.0 / self.px_per_um.max(0.8)).clamp(14.0, 75.0) as f32;
+            self.sim.params.brush_rad_um = (60.0 / self.px_per_um.max(0.8)).clamp(14.0, 72.0) as f32;
         } else {
             self.sim.params.brush_mode = 0;
         }
@@ -398,14 +328,12 @@ impl GpuState {
         }
 
         self.frame_count += 1;
-        if self.frame_count % 20 == 0 || (self.px_per_um > 250.0 && self.sim.params.selected_rbc != INVALID_ID && self.frame_count % 4 == 0) {
-            if self.frame_count % 20 == 0 {
-                self.stats = self.sim.read_stats(&self.device, &self.queue);
-            }
+        if self.frame_count % 20 == 0 {
+            self.stats = self.sim.read_stats(&self.device, &self.queue);
             if self.sim.params.selected_rbc != INVALID_ID {
                 let rbcs = self.sim.read_all_rbcs(&self.device, &self.queue);
                 if let Some(c) = rbcs.get(self.sim.params.selected_rbc as usize) {
-                    if c.state[0] != 0 {
+                    if c.state[0] == 1 {
                         self.inspected_rbc = Some(*c);
                     } else {
                         self.inspected_rbc = None;
@@ -437,32 +365,35 @@ impl GpuState {
             self.cam_x_um,
             self.cam_y_um,
             self.px_per_um,
+            self.focus_z_um,
             self.config.width as f32,
             self.config.height as f32,
             &self.sim.params,
-            &self.stats,
             self.optics_mode,
         );
 
         let raw_input = self.egui_state.take_egui_input(&self.window);
+        let mut req_mode: Option<SimMode> = None;
         let mut req_teleport: Option<&str> = None;
-        let mut req_preset: Option<&str> = None;
         let mut req_reset = false;
         let mut req_clear_sel = false;
 
         let full_output = self.egui_ctx.run(raw_input, |ctx| {
             // Dynamic physical scale bar (bottom-right)
             let (bar_px, bar_label) = compute_scale_bar(self.px_per_um);
-            let scale_title = if cam.nano_blend > 0.55 {
-                "Inside RBC · 1:1 5.5 nm Hemoglobin (330 mg/mL = 270M/RBC)"
-            } else {
-                "Wet-Mount Microscope Slide · 10,000 Unique 3D RBCs + 8,192 Platelets"
-            };
             let fov_um = self.config.width as f64 / self.px_per_um;
-            let fov_text = if fov_um >= 1.5 {
-                format!("FOV {:.0} µm", fov_um)
-            } else {
-                format!("FOV {:.0} nm", fov_um * 1_000.0)
+            let subtitle = match self.mode {
+                SimMode::StillSlide => format!(
+                    "Still Microscope Slide · Focus Z = {:.1} µm · 10,000 3D RBCs",
+                    self.focus_z_um
+                ),
+                SimMode::Circulatory => {
+                    let phase_lbl = if self.sim.params.heart_phase < 0.36 { "Systole (Ejecting)" } else { "Diastole (Filling)" };
+                    format!(
+                        "Human Circulatory Loop · {:.0} BPM ({phase_lbl}) · Focus Z = {:.1} µm",
+                        self.sim.params.heart_bpm, self.focus_z_um
+                    )
+                }
             };
 
             egui::Area::new(egui::Id::new("scale_bar_overlay"))
@@ -476,10 +407,10 @@ impl GpuState {
                         .inner_margin(egui::Margin::symmetric(12, 8))
                         .show(ui, |ui| {
                             ui.with_layout(egui::Layout::top_down(egui::Align::RIGHT), |ui| {
-                                ui.label(egui::RichText::new(scale_title).size(11.5).color(egui::Color32::from_rgb(228, 232, 238)));
+                                ui.label(egui::RichText::new(subtitle).size(11.5).color(egui::Color32::from_rgb(228, 232, 238)));
                                 ui.add_space(4.0);
                                 ui.horizontal(|ui| {
-                                    ui.label(egui::RichText::new(format!("{fov_text}  |  {bar_label}")).size(12.0).strong().color(egui::Color32::WHITE));
+                                    ui.label(egui::RichText::new(format!("FOV {:.0} µm  |  {bar_label}", fov_um)).size(12.0).strong().color(egui::Color32::WHITE));
                                     ui.add_space(8.0);
                                     let (rect, _) = ui.allocate_exact_size(
                                         egui::vec2(bar_px / self.window.scale_factor() as f32, 10.0),
@@ -500,11 +431,23 @@ impl GpuState {
                 return;
             }
 
-            egui::Window::new("Primordial · Live Blood Microscope Slide")
+            egui::Window::new("Primordial · Human Erythrocytes")
                 .default_pos([14.0, 14.0])
-                .default_width(310.0)
+                .default_width(300.0)
                 .resizable(false)
                 .show(ctx, |ui| {
+                    // Clean Mode Switcher (Still Slide vs Circulatory System)
+                    ui.horizontal(|ui| {
+                        let mut m = self.mode;
+                        if ui.selectable_value(&mut m, SimMode::StillSlide, "Microscope Slide").changed() {
+                            req_mode = Some(SimMode::StillSlide);
+                        }
+                        if ui.selectable_value(&mut m, SimMode::Circulatory, "Circulatory System").changed() {
+                            req_mode = Some(SimMode::Circulatory);
+                        }
+                    });
+                    ui.separator();
+
                     ui.horizontal(|ui| {
                         ui.label(egui::RichText::new(format!("{:.0} FPS", self.fps)).strong());
                         ui.separator();
@@ -518,66 +461,60 @@ impl GpuState {
                     });
 
                     ui.separator();
-                    ui.label(egui::RichText::new("Magnification (Scroll or Keys 1–4):").strong().size(12.0));
-                    ui.horizontal_wrapped(|ui| {
-                        if ui.button("10× Full Slide").clicked() { req_teleport = Some("slide"); }
-                        if ui.button("40× Live Field").clicked() { req_teleport = Some("field"); }
-                        if ui.button("100× Close-Up").clicked() { req_teleport = Some("close"); }
-                        if ui.button("5.5 nm Inside RBC").clicked() { req_teleport = Some("nano"); }
-                    });
-
-                    ui.separator();
                     ui.horizontal(|ui| {
                         ui.label(egui::RichText::new("Optics:").strong().size(12.0));
                         ui.selectable_value(&mut self.optics_mode, 0, "Brightfield");
                         ui.selectable_value(&mut self.optics_mode, 1, "Phase");
                         ui.selectable_value(&mut self.optics_mode, 2, "Darkfield");
                     });
-                    ui.horizontal(|ui| {
-                        ui.label(egui::RichText::new("Flow:").strong().size(12.0));
-                        ui.selectable_value(&mut self.sim.params.flow_mode, 0, "Wet-Mount");
-                        ui.selectable_value(&mut self.sim.params.flow_mode, 1, "Still");
-                        ui.selectable_value(&mut self.sim.params.flow_mode, 2, "Capillary");
-                    });
 
                     ui.separator();
-                    ui.label(egui::RichText::new("Live 3D Population (800×500×16 µm Slide)").strong().size(12.0));
-                    ui.label(format!(
-                        "Intact: {} | Burst: {} | Rouleaux: {}\nEdge-on: {} | O₂: {:.0}% | Avg Speed: {:.1} µm/s",
-                        self.stats.intact_rbcs,
-                        self.stats.hemolyzed_rbcs,
-                        self.stats.rouleaux_rbcs,
-                        self.stats.edge_on_rbcs,
-                        self.stats.mean_o2_pct,
-                        self.stats.mean_speed_um_s
-                    ));
-
-                    ui.separator();
-                    ui.label(egui::RichText::new("Experiments").strong().size(12.0));
-                    ui.horizontal_wrapped(|ui| {
-                        if ui.button("Healthy").clicked() { req_preset = Some("healthy"); }
-                        if ui.button("Rouleaux Stack").clicked() { req_preset = Some("rouleaux"); }
-                        if ui.button("Capillary Flow").clicked() { req_preset = Some("capillary"); }
-                        if ui.button("Sickle Crisis").clicked() { req_preset = Some("sickle"); }
-                        if ui.button("Hypotonic Burst").clicked() { req_preset = Some("hypotonic"); }
-                        if ui.button("Hypertonic").clicked() { req_preset = Some("hypertonic"); }
-                    });
-
-                    ui.add_space(4.0);
-                    ui.add(egui::Slider::new(&mut self.sim.params.flow_speed, 0.0..=40.0).text("Flow Speed µm/s"));
-                    ui.add(egui::Slider::new(&mut self.sim.params.fibrinogen, 0.0..=2.2).text("Fibrinogen (Rouleaux)"));
-                    ui.add(egui::Slider::new(&mut self.sim.params.tonicity, 0.48..=1.65).text("Tonicity (1.0=290mOsm)"));
-                    ui.add(egui::Slider::new(&mut self.sim.params.slide_oxygen, 0.05..=1.0).text("Dissolved O₂"));
-                    ui.add(egui::Slider::new(&mut self.sim.params.sickle_mutation, 0.0..=1.0).text("HbS Sickle Gene"));
-                    ui.add(egui::Slider::new(&mut self.sim.params.brownian_temp, 0.1..=2.0).text("Brownian Thermal"));
-
-                    ui.separator();
-                    ui.horizontal(|ui| {
-                        ui.label("Right-Drag:");
-                        ui.selectable_value(&mut self.right_tool, 1, "Pipette");
-                        ui.selectable_value(&mut self.right_tool, 2, "Hypoxia");
-                        ui.selectable_value(&mut self.right_tool, 3, "Hypotonic");
-                    });
+                    match self.mode {
+                        SimMode::StillSlide => {
+                            ui.label(egui::RichText::new("View (Scroll or Keys 1–3):").strong().size(12.0));
+                            ui.horizontal_wrapped(|ui| {
+                                if ui.button("10× Full Slide").clicked() { req_teleport = Some("full"); }
+                                if ui.button("40× Live Field").clicked() { req_teleport = Some("field"); }
+                                if ui.button("100× Close-Up").clicked() { req_teleport = Some("close"); }
+                            });
+                            ui.add_space(4.0);
+                            ui.add(egui::Slider::new(&mut self.sim.params.ambient_o2, 0.05..=1.0).text("Dissolved O₂"));
+                            ui.add(egui::Slider::new(&mut self.focus_z_um, 1.0..=(SLIDE_DEPTH_UM - 1.0)).text("Focus Z (µm)"));
+                            ui.label(egui::RichText::new("Shift + Scroll adjusts microscope focus plane").weak().size(11.0));
+                            ui.separator();
+                            ui.label(format!(
+                                "RBCs: {} | Rouleaux: {} | Indented: {}\nEdge-on: {} | O₂ Sat: {:.1}%",
+                                self.stats.intact_rbcs,
+                                self.stats.rouleaux_rbcs,
+                                self.stats.indented_rbcs,
+                                self.stats.edge_on_rbcs,
+                                self.stats.mean_o2_pct
+                            ));
+                        }
+                        SimMode::Circulatory => {
+                            ui.label(egui::RichText::new("Jump To (Keys 1–4):").strong().size(12.0));
+                            ui.horizontal_wrapped(|ui| {
+                                if ui.button("Full System").clicked() { req_teleport = Some("full"); }
+                                if ui.button("Beating Heart").clicked() { req_teleport = Some("heart"); }
+                                if ui.button("Tissue Capillaries").clicked() { req_teleport = Some("tissue"); }
+                                if ui.button("Lung Capillaries").clicked() { req_teleport = Some("lungs"); }
+                            });
+                            ui.add_space(4.0);
+                            ui.add(egui::Slider::new(&mut self.sim.params.heart_bpm, 35.0..=160.0).text("Heart Rate (BPM)"));
+                            ui.add(egui::Slider::new(&mut self.sim.params.ambient_o2, 0.08..=1.0).text("Alveolar O₂"));
+                            ui.add(egui::Slider::new(&mut self.focus_z_um, 2.0..=(CIRC_DEPTH_UM - 2.0)).text("Focus Z (µm)"));
+                            ui.separator();
+                            let phase_lbl = if self.sim.params.heart_phase < 0.36 { "● SYSTOLE" } else { "○ DIASTOLE" };
+                            ui.label(format!(
+                                "{phase_lbl}  |  Avg Flow: {:.0} µm/s\nArterial (O₂+): {}  |  Venous (O₂-): {}\nMean O₂: {:.1}%  |  Squeezing: {}",
+                                self.stats.mean_speed_um_s,
+                                self.stats.arterial_rbcs,
+                                self.stats.venous_rbcs,
+                                self.stats.mean_o2_pct,
+                                self.stats.indented_rbcs
+                            ));
+                        }
+                    }
                 });
 
             if let Some(c) = self.inspected_rbc {
@@ -585,28 +522,20 @@ impl GpuState {
                     .anchor(egui::Align2::RIGHT_TOP, [-14.0, 14.0])
                     .resizable(false)
                     .show(ctx, |ui| {
-                        let status = if c.state[0] == 2 {
-                            "Hemolyzed Ghost Shell"
-                        } else if c.physio[2] > 0.35 {
-                            "Sickled (Deoxy-HbS Fiber)"
-                        } else if c.physio[3] > 0.28 {
-                            "Echinocyte (Crenated)"
+                        let kind = if c.traits[1] < -0.5 {
+                            "Reticulocyte (Immature RBC)"
                         } else if c.state[1] >= 1 {
-                            "3D Rouleaux Coin-Stack"
-                        } else if c.axis_sw[2].abs() < 0.45 {
-                            "Edge-On Tumbling Disc"
+                            "Healthy Disc (Rouleaux Stack)"
+                        } else if c.axis_atp[2].abs() < 0.45 {
+                            "Healthy Disc (Edge-On)"
                         } else {
-                            "Healthy Biconcave Disc"
+                            "Healthy Biconcave Discocyte"
                         };
-                        let tilt_deg = c.axis_sw[2].abs().clamp(0.0, 1.0).acos().to_degrees();
-                        ui.label(egui::RichText::new(status).strong());
+                        let tilt_deg = c.axis_atp[2].abs().clamp(0.0, 1.0).acos().to_degrees();
+                        ui.label(egui::RichText::new(kind).strong());
                         ui.label(format!("Diameter: {:.2} µm  |  Z-depth: {:.1} µm", c.pos_r[3] * 2.0, c.pos_r[2]));
-                        ui.label(format!("3D Tilt: {:.0}°  |  Contacts: {}", tilt_deg, c.state[2]));
-                        ui.label(format!("Hemoglobin: {:.0}M ({:.0} mg/mL)  |  O₂: {:.0}%", 270.0 * c.traits[3], 330.0 * c.traits[3], c.physio[0] * 100.0));
-                        ui.label(format!("Integrity: {:.0}%  |  HbS Poly: {:.0}%", c.vel_int[3] * 100.0, c.physio[2] * 100.0));
-                        if ui.button("Zoom Inside This RBC (5.5 nm)").clicked() {
-                            req_teleport = Some("nano");
-                        }
+                        ui.label(format!("3D Tilt: {:.0}°  |  Contact Indent: {:.2} µm", tilt_deg, c.indent[3]));
+                        ui.label(format!("Hemoglobin: {:.0} g/L  |  O₂ Sat: {:.1}%", 330.0 * c.traits[3], c.vel_o2[3] * 100.0));
                         if ui.button("Close").clicked() {
                             req_clear_sel = true;
                         }
@@ -614,32 +543,43 @@ impl GpuState {
             }
         });
 
+        if let Some(nm) = req_mode {
+            self.switch_mode(nm);
+        }
         if req_reset {
-            self.sim.reset(&self.device, &self.queue, self.sim.seed.wrapping_add(1));
+            self.sim.set_mode_and_reset(&self.device, &self.queue, self.mode, self.sim.seed.wrapping_add(1));
             self.inspected_rbc = None;
         }
         if req_clear_sel {
             self.inspected_rbc = None;
             self.sim.params.selected_rbc = INVALID_ID;
         }
-        if let Some(p) = req_preset {
-            self.apply_preset(p);
-        }
         if let Some(tp) = req_teleport {
-            match tp {
-                "slide" => {
-                    let fit = self.fit_slide_px_per_um();
-                    self.teleport_to(SLIDE_W_UM as f64 * 0.5, SLIDE_H_UM as f64 * 0.5, fit);
+            match (self.mode, tp) {
+                (_, "full") => {
+                    let fit = self.fit_world_px_per_um();
+                    self.teleport_to(self.sim.params.world_w as f64 * 0.5, self.sim.params.world_h as f64 * 0.5, fit);
                 }
-                "field" => {
-                    let px = (self.config.width as f64) / 145.0;
+                (SimMode::StillSlide, "field") => {
+                    let px = (self.config.width as f64) / 140.0;
                     self.teleport_to(self.cam_x_um.clamp(60.0, SLIDE_W_UM as f64 - 60.0), self.cam_y_um.clamp(60.0, SLIDE_H_UM as f64 - 60.0), px);
                 }
-                "close" => {
+                (SimMode::StillSlide, "close") => {
                     let px = (self.config.width as f64) / 56.0;
                     self.teleport_to(self.cam_x_um.clamp(30.0, SLIDE_W_UM as f64 - 30.0), self.cam_y_um.clamp(30.0, SLIDE_H_UM as f64 - 30.0), px);
                 }
-                "nano" => self.teleport_inside_rbc(),
+                (SimMode::Circulatory, "heart") => {
+                    let px = (self.config.width as f64) / 340.0;
+                    self.teleport_to(600.0, 380.0, px);
+                }
+                (SimMode::Circulatory, "tissue") => {
+                    let px = (self.config.width as f64) / 260.0;
+                    self.teleport_to(1020.0, 380.0, px);
+                }
+                (SimMode::Circulatory, "lungs") => {
+                    let px = (self.config.width as f64) / 260.0;
+                    self.teleport_to(185.0, 380.0, px);
+                }
                 _ => {}
             }
         }
@@ -698,7 +638,7 @@ impl ApplicationHandler for AppHandler {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.state.is_none() {
             let attrs = WindowAttributes::default()
-                .with_title("Primordial — Live 3D Wet-Mount Blood Microscope Slide (10,000 RBCs → 5.5 nm Hb)")
+                .with_title("Primordial — Human Red Blood Cell & Circulatory System Simulation")
                 .with_inner_size(PhysicalSize::new(1520, 920));
             let window = Arc::new(event_loop.create_window(attrs).expect("create window"));
             self.state = Some(GpuState::new(window));
@@ -715,25 +655,43 @@ impl ApplicationHandler for AppHandler {
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
             WindowEvent::Resized(sz) => st.resize(sz),
+            WindowEvent::ModifiersChanged(m) => st.modifiers = m,
             WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
                 if let PhysicalKey::Code(code) = event.physical_key {
                     match code {
                         KeyCode::Space => st.paused = !st.paused,
                         KeyCode::KeyH => st.hud_visible = !st.hud_visible,
                         KeyCode::KeyO => st.optics_mode = (st.optics_mode + 1) % 3,
+                        KeyCode::Tab => {
+                            let next = if st.mode == SimMode::StillSlide { SimMode::Circulatory } else { SimMode::StillSlide };
+                            st.switch_mode(next);
+                        }
                         KeyCode::Digit1 => {
-                            let fit = st.fit_slide_px_per_um();
-                            st.teleport_to(SLIDE_W_UM as f64 * 0.5, SLIDE_H_UM as f64 * 0.5, fit);
+                            let fit = st.fit_world_px_per_um();
+                            st.teleport_to(st.sim.params.world_w as f64 * 0.5, st.sim.params.world_h as f64 * 0.5, fit);
                         }
                         KeyCode::Digit2 => {
-                            let px = (st.config.width as f64) / 145.0;
-                            st.teleport_to(st.cam_x_um.clamp(60.0, SLIDE_W_UM as f64 - 60.0), st.cam_y_um.clamp(60.0, SLIDE_H_UM as f64 - 60.0), px);
+                            if st.mode == SimMode::StillSlide {
+                                let px = (st.config.width as f64) / 140.0;
+                                st.teleport_to(st.cam_x_um.clamp(60.0, SLIDE_W_UM as f64 - 60.0), st.cam_y_um.clamp(60.0, SLIDE_H_UM as f64 - 60.0), px);
+                            } else {
+                                let px = (st.config.width as f64) / 340.0;
+                                st.teleport_to(600.0, 380.0, px);
+                            }
                         }
                         KeyCode::Digit3 => {
-                            let px = (st.config.width as f64) / 56.0;
-                            st.teleport_to(st.cam_x_um.clamp(30.0, SLIDE_W_UM as f64 - 30.0), st.cam_y_um.clamp(30.0, SLIDE_H_UM as f64 - 30.0), px);
+                            if st.mode == SimMode::StillSlide {
+                                let px = (st.config.width as f64) / 56.0;
+                                st.teleport_to(st.cam_x_um.clamp(30.0, SLIDE_W_UM as f64 - 30.0), st.cam_y_um.clamp(30.0, SLIDE_H_UM as f64 - 30.0), px);
+                            } else {
+                                let px = (st.config.width as f64) / 260.0;
+                                st.teleport_to(1020.0, 380.0, px);
+                            }
                         }
-                        KeyCode::Digit4 => st.teleport_inside_rbc(),
+                        KeyCode::Digit4 if st.mode == SimMode::Circulatory => {
+                            let px = (st.config.width as f64) / 260.0;
+                            st.teleport_to(185.0, 380.0, px);
+                        }
                         KeyCode::Escape => {
                             st.inspected_rbc = None;
                             st.sim.params.selected_rbc = INVALID_ID;
@@ -752,9 +710,7 @@ impl ApplicationHandler for AppHandler {
                     } else {
                         if !st.drag_moved {
                             let w = st.screen_to_world_um(st.cursor_pos[0], st.cursor_pos[1]);
-                            if let Some((_, id, cell)) =
-                                st.sim.find_nearest_intact_rbc(&st.device, &st.queue, w, 5.5, false)
-                            {
+                            if let Some((id, cell)) = st.sim.find_nearest_rbc(&st.device, &st.queue, w, 5.5) {
                                 st.sim.params.selected_rbc = id;
                                 st.inspected_rbc = Some(cell);
                             } else {
@@ -783,8 +739,8 @@ impl ApplicationHandler for AppHandler {
                     }
                     st.cam_x_um -= dx / st.px_per_um;
                     st.cam_y_um -= dy / st.px_per_um;
-                    st.cam_x_um = st.cam_x_um.clamp(-120.0, SLIDE_W_UM as f64 + 120.0);
-                    st.cam_y_um = st.cam_y_um.clamp(-120.0, SLIDE_H_UM as f64 + 120.0);
+                    st.cam_x_um = st.cam_x_um.clamp(-140.0, st.sim.params.world_w as f64 + 140.0);
+                    st.cam_y_um = st.cam_y_um.clamp(-140.0, st.sim.params.world_h as f64 + 140.0);
                     st.last_mouse = p;
                 }
                 st.cursor_pos = p;
@@ -795,13 +751,18 @@ impl ApplicationHandler for AppHandler {
                     MouseScrollDelta::PixelDelta(pos) => pos.y / 60.0,
                 };
                 if scroll.abs() > 1e-4 {
-                    st.smooth_teleport = false;
-                    let world_before = st.screen_to_world_um(st.cursor_pos[0], st.cursor_pos[1]);
-                    let factor = 1.22_f64.powf(scroll);
-                    st.px_per_um = (st.px_per_um * factor).clamp(0.85, 14_000.0);
-                    let world_after = st.screen_to_world_um(st.cursor_pos[0], st.cursor_pos[1]);
-                    st.cam_x_um += world_before[0] - world_after[0];
-                    st.cam_y_um += world_before[1] - world_after[1];
+                    if st.modifiers.state().shift_key() {
+                        // Shift + Scroll finely adjusts the microscope optical focal plane Z!
+                        st.focus_z_um = (st.focus_z_um + scroll as f32 * 0.65).clamp(1.0, st.sim.params.world_depth - 1.0);
+                    } else {
+                        st.smooth_teleport = false;
+                        let world_before = st.screen_to_world_um(st.cursor_pos[0], st.cursor_pos[1]);
+                        let factor = 1.22_f64.powf(scroll);
+                        st.px_per_um = (st.px_per_um * factor).clamp(0.75, 55.0);
+                        let world_after = st.screen_to_world_um(st.cursor_pos[0], st.cursor_pos[1]);
+                        st.cam_x_um += world_before[0] - world_after[0];
+                        st.cam_y_um += world_before[1] - world_after[1];
+                    }
                 }
             }
             WindowEvent::RedrawRequested => {

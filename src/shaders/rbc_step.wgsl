@@ -1,37 +1,15 @@
-// 10,000 Unique 3D-Oriented Deformable Human Red Blood Cells on a Live Wet-Mount Microscope Slide!
-// - Exact 3D anisotropic oblate biconcave-disc collisions (edge-to-edge 7.82 um, face-to-face 2.52 um!)
-// - 3D rotational tumbling torque, Jeffery shear orbits, soft-body contact flattening & parachute cupping
-// - True 3D coin-stack Rouleaux formation (face-to-face fibrinogen alignment & axial nesting!)
-// - Real Hill O2 saturation, Van 't Hoff osmotic swelling/hemolysis, echinocyte crenation & HbS sickling!
+// Ultra-Realistic 3D Human Erythrocyte Physics Engine (10,000 Unique Soft-Body RBCs)
+// - True low-Reynolds (Re ~ 10^-4) pairwise squeeze-film lubrication & viscous slipstream
+// - Real soft-body local contact indentation plane + ~150 ms viscoelastic recovery
+// - Healthy physiological 2-6 pN (~3 k_B T) reversible Rouleaux equilibrium (no giant inflamed snakes!)
+// - Mode 0: Pure Still Microscope Slide | Mode 1: Human Double-Loop Circulatory System with Beating Heart & Gas Exchange!
 
 @group(0) @binding(0) var<uniform> params: SimParams;
 @group(0) @binding(1) var<storage, read> rbcs_in: array<Rbc3D>;
 @group(0) @binding(2) var<storage, read_write> rbcs_out: array<Rbc3D>;
 @group(0) @binding(3) var<storage, read> g_counts: array<u32>;
 @group(0) @binding(4) var<storage, read> g_items: array<u32>;
-@group(0) @binding(5) var<storage, read> fluid_vel: array<vec4<f32>>;
 
-fn fidx(x: i32, y: i32) -> u32 {
-    let cx = clamp(x, 0, i32(FLUID_W) - 1);
-    let cy = clamp(y, 0, i32(FLUID_H) - 1);
-    return u32(cy) * FLUID_W + u32(cx);
-}
-
-fn sample_fluid(p_um: vec2<f32>) -> vec4<f32> {
-    let fx_all = (p_um.x / params.slide_w) * f32(FLUID_W) - 0.5;
-    let fy_all = (p_um.y / params.slide_h) * f32(FLUID_H) - 0.5;
-    let x0 = i32(floor(fx_all));
-    let y0 = i32(floor(fy_all));
-    let fx = clamp(fx_all - f32(x0), 0.0, 1.0);
-    let fy = clamp(fy_all - f32(y0), 0.0, 1.0);
-    let v00 = fluid_vel[fidx(x0, y0)];
-    let v10 = fluid_vel[fidx(x0 + 1, y0)];
-    let v01 = fluid_vel[fidx(x0, y0 + 1)];
-    let v11 = fluid_vel[fidx(x0 + 1, y0 + 1)];
-    return mix(mix(v00, v10, fx), mix(v01, v11, fx), fy);
-}
-
-// Effective semi-axis of an oblate biconcave disc with radius R, half-thickness H, normal n along unit direction dir
 fn disc_extent(dir: vec3<f32>, n: vec3<f32>, r: f32, h: f32) -> f32 {
     let cn = abs(dot(dir, n));
     let cn2 = cn * cn;
@@ -46,81 +24,32 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (cid >= params.rbc_count) { return; }
 
     var c = rbcs_in[cid];
-    let alive = c.state.x;
-    if (alive == 0u) {
-        rbcs_out[cid] = c;
-        return;
-    }
-
-    // Hemolyzed ghost shell gently fades out while drifting in plasma
-    if (alive == 2u) {
-        let fl = sample_fluid(c.pos_r.xy);
-        c.vel_int.x = mix(c.vel_int.x, fl.x, 0.12);
-        c.vel_int.y = mix(c.vel_int.y, fl.y, 0.12);
-        c.pos_r.x = clamp(c.pos_r.x + c.vel_int.x * params.dt, 4.0, params.slide_w - 4.0);
-        c.pos_r.y = clamp(c.pos_r.y + c.vel_int.y * params.dt, 4.0, params.slide_h - 4.0);
-        let ga = select(0u, c.state.w - 4u, c.state.w > 4u);
-        c.state.w = ga;
-        if (ga == 0u) { c.state.x = 0u; }
+    if (c.state.x != 1u) {
         rbcs_out[cid] = c;
         return;
     }
 
     var pos = c.pos_r.xyz;
     let rad = c.pos_r.w;
-    var vel = c.vel_int.xyz;
-    var integrity = c.vel_int.w;
-    var axis = normalize(c.axis_sw.xyz + vec3<f32>(0.0, 0.0, 1e-5));
-    var swell = c.axis_sw.w;
+    var vel = c.vel_o2.xyz;
+    var o2_sat = c.vel_o2.w;
+    var axis = normalize(c.axis_atp.xyz + vec3<f32>(0.0, 0.0, 1e-5));
+    let atp = c.axis_atp.w;
     var omega = c.omega_ph.xyz;
     let phase = c.omega_ph.w;
-
     var deform = c.deform;
-    let spec_stiff = clamp(c.traits.x * params.spectrin_scale, 0.25, 2.4);
+    var indent = c.indent;
+
+    let spec_stiff = c.traits.x;
     let zeta = c.traits.z;
+    let half_h = RBC_THICK_UM * 0.5;
+    let is_circ = params.sim_mode == 1u;
 
     // -------------------------------------------------------------------------
-    // 1. Real Biochemistry: Hill O2, Van 't Hoff Osmosis, Crenation, HbS Sickle
+    // 1. 3D Neighbor Interactions: Soft-Body Indentation, Low-Re Lubrication & Healthy 3 pN Rouleaux
     // -------------------------------------------------------------------------
-    let edge_d = min(min(pos.x, params.slide_w - pos.x), min(pos.y, params.slide_h - pos.y));
-    let edge_evap_f = smoothstep(30.0, 2.0, edge_d) * params.edge_evap;
-
-    var local_o2 = params.slide_oxygen;
-    var local_ton = params.tonicity + edge_evap_f * 0.38;
-    if (params.brush_mode == 2u || params.brush_mode == 3u) {
-        let bd = length(pos.xy - params.brush_pos_um);
-        let br = max(params.brush_rad_um, 18.0);
-        let bw = exp(-(bd * bd) / (br * br * 0.55));
-        if (params.brush_mode == 2u) { local_o2 *= (1.0 - 0.94 * bw); }
-        if (params.brush_mode == 3u) { local_ton = mix(local_ton, 0.50, bw * 0.92); }
-    }
-
-    let o2_sat = mix(c.physio.x, hill_o2_sat(local_o2), 0.055);
-    let atp = mix(c.physio.y, clamp(params.atp_supply, 0.03, 1.2), 0.025);
-
-    let hbs_gene = clamp(params.sickle_mutation * c.traits.y, 0.0, 1.0);
-    let target_poly = select(0.0, clamp((0.50 - o2_sat) * 2.5, 0.0, 1.0) * hbs_gene, hbs_gene > 0.08);
-    let hbs_poly = mix(c.physio.z, target_poly, 0.045);
-
-    // Van 't Hoff osmotic swelling (tonicity < 1 swells disc -> sphere -> burst; > 1 shrinks -> crenate)
-    let target_swell = clamp((1.0 - local_ton) * 2.6 + max(0.0, 0.25 - atp) * 0.4, -0.35, 1.35);
-    swell = mix(swell, target_swell, 0.045);
-
-    let target_cren = max(
-        clamp((local_ton - 1.14) * 2.1, 0.0, 1.0),
-        clamp((0.24 - atp) * 2.2, 0.0, 0.8)
-    );
-    let crenation = mix(c.physio.w, target_cren, 0.045);
-
-    // Effective half-thickness grows as cell swells osmotically from biconcave disc (1.26 um) -> sphere (3.2 um)
-    let half_h = mix(RBC_THICK_UM * 0.5, rad * 0.86, clamp(swell, 0.0, 1.0)) * (1.0 - clamp(-swell, 0.0, 0.35) * 0.4);
-    let eff_r = rad * (1.0 - clamp(-swell, 0.0, 0.35) * 0.16) * (1.0 + hbs_poly * 0.14);
-
-    // -------------------------------------------------------------------------
-    // 2. 3D Neighbor Interactions: Anisotropic Contact, Tumbling & 3D Rouleaux!
-    // -------------------------------------------------------------------------
-    let gx0 = clamp(i32(floor((pos.x / params.slide_w) * f32(GRID_W))), 0, i32(GRID_W) - 1);
-    let gy0 = clamp(i32(floor((pos.y / params.slide_h) * f32(GRID_H))), 0, i32(GRID_H) - 1);
+    let gx0 = clamp(i32(floor((pos.x / params.world_w) * f32(GRID_W))), 0, i32(GRID_W) - 1);
+    let gy0 = clamp(i32(floor((pos.y / params.world_h) * f32(GRID_H))), 0, i32(GRID_H) - 1);
 
     var force = vec3<f32>(0.0);
     var torque = vec3<f32>(0.0);
@@ -128,6 +57,13 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     var contact_dir_acc = vec2<f32>(0.0);
     var contacts = 0u;
     var roul_links = 0u;
+
+    // Track strongest local contact indentation plane (in world coords, converted to local disc frame below)
+    var best_indent_dir = vec3<f32>(0.0);
+    var best_indent_depth = 0.0;
+
+    // Healthy physiological fibrinogen bridging strength (2-6 pN = ~3 k_B T reversible short stacks!)
+    let phys_fib = select(0.36, 0.22, is_circ);
 
     for (var dy = -2; dy <= 2; dy = dy + 1) {
         let gy = gy0 + dy;
@@ -145,71 +81,76 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
                 let d_vec = pos - oc.pos_r.xyz;
                 let d2 = dot(d_vec, d_vec);
-                if (d2 > 105.0 || d2 < 1e-6) { continue; } // > 10.2 um skip
+                if (d2 > 96.0 || d2 < 1e-6) { continue; }
 
                 let dist = sqrt(d2);
                 let dir = d_vec / dist;
-                let o_axis = normalize(oc.axis_sw.xyz + vec3<f32>(0.0, 0.0, 1e-5));
-                let o_sw = oc.axis_sw.w;
-                let o_r = oc.pos_r.w * (1.0 - clamp(-o_sw, 0.0, 0.35) * 0.16) * (1.0 + oc.physio.z * 0.14);
-                let o_h = mix(RBC_THICK_UM * 0.5, oc.pos_r.w * 0.86, clamp(o_sw, 0.0, 1.0));
+                let o_axis = normalize(oc.axis_atp.xyz + vec3<f32>(0.0, 0.0, 1e-5));
+                let o_r = oc.pos_r.w;
 
-                let ext_i = disc_extent(dir, axis, eff_r, half_h);
-                let ext_j = disc_extent(dir, o_axis, o_r, o_h);
-                let eq_dist = (ext_i + ext_j) * 0.96;
+                let ext_i = disc_extent(dir, axis, rad, half_h);
+                let ext_j = disc_extent(dir, o_axis, o_r, half_h);
+                let eq_dist = (ext_i + ext_j) * 0.97;
+                let gap = dist - eq_dist;
 
-                let rel_v = oc.vel_int.xyz - vel;
+                let rel_v = oc.vel_o2.xyz - vel;
 
-                if (dist < eq_dist) {
-                    // Real 3D soft-body Hertzian contact + elastic flattening + tipping torque!
-                    let pen = (eq_dist - dist) / max(eq_dist, 1.0);
-                    let k_rep = (125.0 + spec_stiff * 55.0) * (0.85 + 0.15 * zeta);
+                if (gap < 0.0) {
+                    // Real soft-body Hertzian contact + local membrane indentation facet!
+                    let overlap_um = -gap;
+                    let pen = overlap_um / max(eq_dist, 1.0);
+                    let k_rep = (115.0 + spec_stiff * 45.0) * (0.88 + 0.12 * zeta);
                     force += dir * (pen * k_rep);
-                    // Viscous lubrication & tangential friction between colliding cells
-                    force += rel_v * (0.38 * pen);
 
-                    // Real 3D contact torque: glancing/rim collisions tip and tumble discs in 3D!
+                    // Strong low-Reynolds contact lubrication & viscous shear coupling (zero billiard bounce!)
+                    let v_rad = dot(rel_v, dir) * dir;
+                    let v_tan = rel_v - v_rad;
+                    force += v_rad * (1.85 * pen + 0.45) + v_tan * (0.55 * pen + 0.15);
+
+                    // Off-axis contact torque tips & rolls bumping discs realistically in 3D
                     let ax_dot = dot(dir, axis);
-                    let tip_cross = cross(axis, dir);
-                    // Oblique contact (neither purely edge-on nor purely face-on) tips the disc cleanly
-                    torque += tip_cross * (ax_dot * pen * 14.0);
+                    torque += cross(axis, dir) * (ax_dot * pen * 11.5);
+
+                    // Record local indentation plane (pointing from center toward pressing neighbor = -dir)
+                    let ind_d = clamp(overlap_um * 0.72, 0.0, 1.35);
+                    if (ind_d > best_indent_depth) {
+                        best_indent_depth = ind_d;
+                        best_indent_dir = -dir;
+                    }
 
                     contact_squash += pen;
                     contact_dir_acc += dir.xy * pen;
                     contacts += 1u;
-                } else if (params.fibrinogen > 0.08 && hbs_poly < 0.35 && oc.physio.z < 0.35 && crenation < 0.45) {
-                    // TRUE 3D COIN-STACK ROULEAUX (Fibrinogen face-to-face bridging!)
-                    // Aligns disc normals parallel & nests flat faces cleanly at ~2.35 um spacing like poker chips!
-                    let gap = dist - eq_dist;
-                    if (gap < 2.6) {
-                        let ax_sign = select(-1.0, 1.0, dot(axis, o_axis) >= 0.0);
-                        let o_aligned = o_axis * ax_sign;
-                        let face_dot = dot(axis, o_aligned); // 0..1 parallel faces
-                        let dir_along_ax = abs(dot(dir, axis)); // 1 = directly above/below flat face!
+                } else if (gap < 1.85) {
+                    // TRUE LOW-REYNOLDS (Re ~ 10^-4) SQUEEZE-FILM PLASMA LUBRICATION!
+                    // Thin plasma film between nearby membranes resists rapid approach/separation & couples slipstream!
+                    let lub_w = 1.0 / (gap + 0.35) - 1.0 / 2.20;
+                    let v_rad = dot(rel_v, dir) * dir;
+                    let v_tan = rel_v - v_rad;
+                    force += v_rad * (lub_w * 0.42) + v_tan * (lub_w * 0.16);
 
-                        let net_fib = max(0.0, params.fibrinogen - 0.18 * zeta);
-                        if (net_fib > 0.05 && dir_along_ax > 0.42 && face_dot > 0.35) {
-                            let w_roul = smoothstep(2.6, 0.0, gap) * smoothstep(0.42, 0.85, dir_along_ax) * net_fib;
-                            // 1. Axial attraction toward face-to-face dimple nesting (~2.25 um)
-                            let target_sp = max(half_h + o_h - 0.25, 2.05);
-                            let pull = (dist - target_sp) * 18.0 * w_roul;
-                            force -= dir * clamp(pull, -18.0, 26.0);
+                    // Calibrated healthy 2-6 pN (~3 k_B T) reversible Rouleaux face-to-face bridging!
+                    // Softly limits runaway inflammatory mega-snakes by only bridging up to 2 axial faces cleanly!
+                    let ax_sign = select(-1.0, 1.0, dot(axis, o_axis) >= 0.0);
+                    let o_aligned = o_axis * ax_sign;
+                    let face_dot = dot(axis, o_aligned);
+                    let dir_along_ax = abs(dot(dir, axis));
+                    let net_fib = max(0.0, phys_fib - 0.16 * zeta);
 
-                            // 2. Lateral centering onto shared coin-stack axis (keeps stacks tidy & sinuous!)
-                            let avg_ax = normalize(axis + o_aligned + vec3<f32>(0.0, 0.0, 1e-4));
-                            let axial_comp = dot(d_vec, avg_ax) * avg_ax;
-                            let lateral_off = d_vec - axial_comp;
-                            force -= lateral_off * (8.5 * w_roul);
+                    if (net_fib > 0.03 && roul_links < 2u && dir_along_ax > 0.58 && face_dot > 0.55) {
+                        let w_roul = smoothstep(1.85, 0.0, gap) * smoothstep(0.58, 0.90, dir_along_ax) * net_fib;
+                        let target_sp = RBC_THICK_UM - 0.18; // gentle biconcave dimple nesting (~2.34 um)
+                        let pull = (dist - target_sp) * 10.5 * w_roul;
+                        force -= dir * clamp(pull, -8.0, 12.0);
 
-                            // 3. Alignment torque: rotates both discs parallel + perpendicular to stack tangent!
-                            torque += cross(axis, o_aligned) * (13.5 * w_roul);
-                            let stack_dir = select(-dir, dir, dot(dir, axis) >= 0.0);
-                            torque += cross(axis, stack_dir) * (5.5 * w_roul);
-
-                            // 4. Co-movement damping so Rouleaux stacks glide & flex together as a chain!
-                            force += rel_v * (0.65 * w_roul);
-                            roul_links += 1u;
-                        }
+                        // Gentle axial centering & parallel face alignment torque
+                        let avg_ax = normalize(axis + o_aligned + vec3<f32>(0.0, 0.0, 1e-4));
+                        let lateral = d_vec - dot(d_vec, avg_ax) * avg_ax;
+                        force -= lateral * (4.8 * w_roul);
+                        torque += cross(axis, o_aligned) * (7.5 * w_roul);
+                        torque += cross(axis, select(-dir, dir, dot(dir, axis) >= 0.0)) * (3.2 * w_roul);
+                        force += rel_v * (0.45 * w_roul);
+                        roul_links += 1u;
                     }
                 }
             }
@@ -217,125 +158,213 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 
     // -------------------------------------------------------------------------
-    // 3. 2-Way Plasma Hydrodynamics, Jeffery Shear Orbits & Thermal Brownian!
+    // 2. Environment: Pure Still Slide vs. Human Double-Loop Circulatory System!
     // -------------------------------------------------------------------------
-    let fl = sample_fluid(pos.xy);
-    // Parabolic Poiseuille depth profile inside the 16 um coverslip film (fastest at z=8 um, slower near glass walls)
-    let z_norm = (pos.z / params.slide_depth) * 2.0 - 1.0;
-    let z_prof = max(0.28, 1.0 - z_norm * z_norm * 0.65);
-    let u_plasma = vec3<f32>(fl.x * z_prof, fl.y * z_prof, 0.0);
+    var u_plasma = vec3<f32>(0.0);
+    var flow_shear = 0.0;
 
-    // Stokes viscous drag couples cell smoothly to plasma currents
-    let drag_k = 7.5;
-    force += (u_plasma - vel) * drag_k;
+    if (!is_circ) {
+        // MODE 0: PURE STILL MICROSCOPE SLIDE!
+        // Zero bulk flow: pure overdamped Stokes drag + authentic 37C Brownian motion + subtle sedimentation!
+        let target_o2 = hill_o2_sat(params.ambient_o2);
+        o2_sat = mix(o2_sat, target_o2, 0.05);
 
-    // Real 3D Jeffery-orbit shear torque from vertical (dU/dz) & in-plane fluid vorticity (curl)!
-    // Near the glass slide (z_norm < 0) vs coverslip (z_norm > 0), Poiseuille shear flips discs in 3D!
-    let du_dz = vec2<f32>(fl.x, fl.y) * (-1.3 * z_norm / max(params.slide_depth * 0.5, 1.0));
-    let shear_mag = length(du_dz);
-    let j_torque_z = vec3<f32>(0.0, 0.0, fl.z * 0.65); // in-plane vorticity spin
-    let j_torque_flip = vec3<f32>(-du_dz.y, du_dz.x, 0.0) * 0.48; // 3D tumbling in vertical shear!
-    torque += j_torque_z + j_torque_flip;
+        // Overdamped Stokes plasma drag
+        force -= vel * 9.5;
 
-    // 3D Thermal Brownian Translation & Rotational Diffusion (alive even when bulk flow is OFF!)
+        // Gentle interactive micro-pipette push (right-drag)
+        if (params.brush_mode == 1u) {
+            let rel = pos.xy - params.brush_pos_um;
+            let bd = length(rel);
+            let br = max(params.brush_rad_um, 14.0);
+            if (bd < br) {
+                let bw = smoothstep(br, 0.0, bd);
+                force.x += params.brush_vel_um.x * bw * 3.8;
+                force.y += params.brush_vel_um.y * bw * 3.8;
+            }
+        }
+
+        // Slide coverslip horizontal walls
+        let margin = rad + 1.2;
+        if (pos.x < margin) { force.x += (margin - pos.x) * 85.0; }
+        else if (pos.x > params.world_w - margin) { force.x -= (pos.x - (params.world_w - margin)) * 85.0; }
+        if (pos.y < margin) { force.y += (margin - pos.y) * 85.0; }
+        else if (pos.y > params.world_h - margin) { force.y -= (pos.y - (params.world_h - margin)) * 85.0; }
+
+        // Very gentle settling toward bottom glass slide (real ESR physics!)
+        force.z -= 0.85;
+    } else {
+        // MODE 1: REAL HUMAN DOUBLE-LOOP CIRCULATORY SYSTEM (Beating Heart + Valves + Lungs + Tissue!)
+        let vasc = eval_vascular(pos.xy, params.heart_phase);
+
+        // Parabolic depth profile inside the 24 um vessel lumen depth
+        let z_norm = (pos.z / params.world_depth) * 2.0 - 1.0;
+        let z_prof = max(0.35, 1.0 - z_norm * z_norm * 0.58);
+        u_plasma = vec3<f32>(vasc.flow * z_prof, 0.0);
+
+        // If hitting a CLOSED one-way heart valve leaflet, block flow & hold cell cleanly upstream!
+        if (vasc.valve_block > 0.25) {
+            u_plasma *= (1.0 - vasc.valve_block * 0.92);
+            force -= vel * (vasc.valve_block * 18.0);
+        }
+
+        // Stokes coupling to pulsatile blood flow
+        force += (u_plasma - vel) * 8.5;
+
+        // Endothelial vessel wall confinement (keeps 100% of RBCs cleanly inside the beating heart & vessels!)
+        let wall_margin = rad * 0.65;
+        if (vasc.sdf > -wall_margin) {
+            let g = eval_vascular_grad(pos.xy, params.heart_phase);
+            let pen = vasc.sdf + wall_margin;
+            force.x -= g.x * (pen * 180.0);
+            force.y -= g.y * (pen * 180.0);
+            // Smooth endothelial wall slip + gentle Fahraeus-Lindqvist axial alignment!
+            let vn = dot(vel.xy, g);
+            if (vn > 0.0) {
+                vel.x -= g.x * vn * 0.85;
+                vel.y -= g.y * vn * 0.85;
+            }
+            // Narrow capillary endothelial wall squeezes & indents RBC cleanly!
+            let wall_ind = clamp(pen * 0.55, 0.0, 1.15);
+            if (wall_ind > best_indent_depth) {
+                best_indent_depth = wall_ind;
+                best_indent_dir = vec3<f32>(g, 0.0);
+            }
+        }
+
+        // Real 3D Jeffery-orbit shear tumbling + capillary parachute alignment!
+        let f_spd = length(u_plasma.xy);
+        flow_shear = f_spd * 0.015;
+        if (f_spd > 4.0) {
+            let f_dir = u_plasma.xy / f_spd;
+            // Inside narrow capillaries (vessel_kind ~ 1), RBCs align & cup into classic parachutes!
+            let is_cap = smoothstep(0.6, 1.1, vasc.vessel_kind) * smoothstep(1.5, 1.0, vasc.vessel_kind);
+            if (is_cap > 0.25) {
+                let target_ax = vec3<f32>(f_dir, 0.15);
+                let ax_s = select(-1.0, 1.0, dot(axis, target_ax) >= 0.0);
+                torque += cross(axis, normalize(target_ax) * ax_s) * (5.5 * is_cap);
+            } else {
+                // In arteries/veins, Poiseuille depth shear drives real 3D Jeffery-orbit tumbling!
+                let du_dz = u_plasma.xy * (-1.15 * z_norm / max(params.world_depth * 0.5, 1.0));
+                torque += vec3<f32>(-du_dz.y, du_dz.x, 0.0) * 0.42;
+            }
+        }
+
+        // REAL PHYSIOLOGICAL O2 GAS EXCHANGE!
+        // Lung Alveolar Capillaries (o2_zone > 0): absorb O2 up to ambient/alveolar Hill saturation!
+        // Systemic Tissue Capillaries (o2_zone < 0): offload O2 into tissues (97% -> ~64% venous burgundy!)
+        let lung_target = hill_o2_sat(params.ambient_o2);
+        let tissue_target = clamp(lung_target * 0.58, 0.12, 0.66);
+        if (vasc.o2_zone > 0.15) {
+            o2_sat = mix(o2_sat, lung_target, 0.095 * vasc.o2_zone);
+        } else if (vasc.o2_zone < -0.15) {
+            o2_sat = mix(o2_sat, tissue_target, 0.065 * (-vasc.o2_zone));
+        }
+
+        // Interactive pipette push works inside vessels too!
+        if (params.brush_mode == 1u) {
+            let rel = pos.xy - params.brush_pos_um;
+            let bd = length(rel);
+            let br = max(params.brush_rad_um, 18.0);
+            if (bd < br) {
+                let bw = smoothstep(br, 0.0, bd);
+                force.x += params.brush_vel_um.x * bw * 4.5;
+                force.y += params.brush_vel_um.y * bw * 4.5;
+            }
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // 3. 37 C Thermal Brownian Translation & Rotational Diffusion
+    // -------------------------------------------------------------------------
     let seed = cid * 747796405u + params.tick * 2891336453u + 19u;
     let br_t = params.brownian_temp;
     let br_f = vec3<f32>(
         rand_signed(seed),
         rand_signed(seed ^ 0x9E3779B9u),
         rand_signed(seed ^ 0x85EBCA6Bu) * 0.55
-    ) * (16.0 * br_t);
+    ) * (14.5 * br_t);
     let br_tau = vec3<f32>(
         rand_signed(seed ^ 0xC2B2AE35u),
         rand_signed(seed ^ 0x27D4EB2Fu),
         rand_signed(seed ^ 0x165667B1u)
-    ) * (2.6 * br_t);
+    ) * (2.2 * br_t);
     force += br_f;
     torque += br_tau;
 
-    // -------------------------------------------------------------------------
-    // 4. Glass Slide (z=0) & Coverslip (z=16 um) Walls + Rectangular Slide Edges
-    // -------------------------------------------------------------------------
-    let z_ext = disc_extent(vec3<f32>(0.0, 0.0, 1.0), axis, eff_r, half_h);
+    // Top/Bottom glass or vessel Z-confinement
+    let z_ext = disc_extent(vec3<f32>(0.0, 0.0, 1.0), axis, rad, half_h);
     let z_min = z_ext + 0.35;
-    let z_max = params.slide_depth - z_ext - 0.35;
+    let z_max = params.world_depth - z_ext - 0.35;
     if (pos.z < z_min) {
         let pen = z_min - pos.z;
         force.z += pen * 85.0;
-        // Gentle glass wall alignment if edge hits glass hard
-        torque += cross(axis, vec3<f32>(0.0, 0.0, select(-1.0, 1.0, axis.z >= 0.0))) * (pen * 2.2);
+        torque += cross(axis, vec3<f32>(0.0, 0.0, select(-1.0, 1.0, axis.z >= 0.0))) * (pen * 1.8);
     } else if (pos.z > z_max) {
         let pen = pos.z - z_max;
         force.z -= pen * 85.0;
-        torque += cross(axis, vec3<f32>(0.0, 0.0, select(-1.0, 1.0, axis.z >= 0.0))) * (pen * 2.2);
-    }
-    // Very slight sedimentation gravity toward glass slide floor (realistic wet-mount settling)
-    force.z -= 1.4;
-
-    // Coverslip horizontal edges (in Capillary Flow mode, wrap smoothly left<->right; otherwise soft coverslip meniscus wall)
-    let margin = eff_r + 1.2;
-    if (pos.y < margin) { force.y += (margin - pos.y) * 95.0; }
-    else if (pos.y > params.slide_h - margin) { force.y -= (pos.y - (params.slide_h - margin)) * 95.0; }
-    if (params.flow_mode != 2u) {
-        if (pos.x < margin) { force.x += (margin - pos.x) * 95.0; }
-        else if (pos.x > params.slide_w - margin) { force.x -= (pos.x - (params.slide_w - margin)) * 95.0; }
+        torque += cross(axis, vec3<f32>(0.0, 0.0, select(-1.0, 1.0, axis.z >= 0.0))) * (pen * 1.8);
     }
 
     // -------------------------------------------------------------------------
-    // 5. Integrate 3D Velocity, Position, 3D Orientation & Elastic Deformation
+    // 4. Integrate 3D Motion, Orientation, Soft-Body Indentation & Viscoelasticity
     // -------------------------------------------------------------------------
     vel += force * params.dt;
+    let max_spd = select(45.0, 210.0, is_circ);
     let spd = length(vel);
-    if (spd > 95.0) { vel *= (95.0 / spd); }
+    if (spd > max_spd) { vel *= (max_spd / spd); }
     pos += vel * params.dt;
 
-    if (params.flow_mode == 2u) {
-        if (pos.x > params.slide_w + 4.0) { pos.x -= params.slide_w + 8.0; }
-        else if (pos.x < -4.0) { pos.x += params.slide_w + 8.0; }
-    } else {
-        pos.x = clamp(pos.x, 2.0, params.slide_w - 2.0);
+    // Hard safety clamp for circulatory wall so zero RBCs ever escape outside a vessel!
+    if (is_circ) {
+        let v_post = eval_vascular(pos.xy, params.heart_phase);
+        if (v_post.sdf > -1.0) {
+            let g = eval_vascular_grad(pos.xy, params.heart_phase);
+            pos.x -= g.x * (v_post.sdf + 1.4);
+            pos.y -= g.y * (v_post.sdf + 1.4);
+        }
     }
-    pos.y = clamp(pos.y, 2.0, params.slide_h - 2.0);
-    pos.z = clamp(pos.z, 1.1, params.slide_depth - 1.1);
 
-    // Rotational Stokes damping + Rodrigues 3D orientation update
-    omega = (omega + torque * params.dt) * exp(-5.2 * params.dt);
+    pos.x = clamp(pos.x, 3.0, params.world_w - 3.0);
+    pos.y = clamp(pos.y, 3.0, params.world_h - 3.0);
+    pos.z = clamp(pos.z, 1.1, params.world_depth - 1.1);
+
+    omega = (omega + torque * params.dt) * exp(-5.6 * params.dt);
     let w_mag = length(omega);
     if (w_mag > 6.5) { omega *= (6.5 / w_mag); }
     axis = normalize(axis + cross(omega, axis) * params.dt + vec3<f32>(0.0, 0.0, 1e-6));
 
-    // Soft-body elastic deformation response (elongation from shear + contact squeezing + parachute cup!)
-    let inv_stiff = 1.0 / max(spec_stiff, 0.35);
-    let target_str = clamp((contact_dir_acc * 0.24 + u_plasma.xy * 0.0045) * inv_stiff, vec2<f32>(-0.34), vec2<f32>(0.34));
-    let target_cup = clamp((shear_mag * 0.08 + contact_squash * 0.16) * inv_stiff, 0.0, 0.55);
-    let target_sq = clamp(contact_squash * 0.42 * inv_stiff, 0.0, 0.55);
-    deform = mix(deform, vec4<f32>(target_str, target_cup, target_sq), 0.18);
+    // Viscoelastic soft-body deformation (~150 ms human RBC membrane recovery time!)
+    let inv_stiff = 1.0 / max(spec_stiff, 0.45);
+    let target_str = clamp((contact_dir_acc * 0.22 + u_plasma.xy * 0.0024) * inv_stiff, vec2<f32>(-0.32), vec2<f32>(0.32));
+    let target_cup = clamp((flow_shear * 0.35 + contact_squash * 0.14) * inv_stiff, 0.0, 0.65);
+    let target_sq = clamp(contact_squash * 0.38 * inv_stiff, 0.0, 0.55);
+    deform = mix(deform, vec4<f32>(target_str, target_cup, target_sq), 0.16);
 
-    // Real Osmotic & Mechanical Hemolysis (ruptures into translucent ghost membrane when over-swollen!)
-    let over_sw = max(0.0, swell - 0.92);
-    let mech_str = max(0.0, contact_squash - 1.45);
-    let fragility = 1.0 + max(0.0, 0.65 - spec_stiff) * 0.9;
-    let dmg = (over_sw * 0.095 + mech_str * 0.06) * fragility;
-    if (dmg > 0.0005) {
-        integrity = max(0.0, integrity - dmg);
+    // Transform active contact indentation normal into local cell disc frame + viscoelastic relaxation!
+    let basis = disc_basis(axis);
+    if (best_indent_depth > 0.02) {
+        let loc_dir = normalize(vec3<f32>(
+            dot(best_indent_dir, basis[0]),
+            dot(best_indent_dir, basis[1]),
+            dot(best_indent_dir, basis[2])
+        ) + vec3<f32>(1e-5, 0.0, 0.0));
+        let blended_dir = normalize(mix(indent.xyz, loc_dir, 0.32) + vec3<f32>(1e-5, 0.0, 0.0));
+        let blended_d = mix(indent.w, best_indent_depth * inv_stiff, 0.30);
+        indent = vec4<f32>(blended_dir, clamp(blended_d, 0.0, 1.45));
     } else {
-        integrity = min(1.0, integrity + 0.002 * atp);
-    }
-
-    var new_alive = alive;
-    var ghost_a = 1000u;
-    if (integrity <= 0.001) {
-        new_alive = 2u; // Ruptured ghost shell!
-        ghost_a = 1000u;
+        // Real ~150 ms spectrin viscoelastic spring-back!
+        indent.w *= 0.86;
+        if (indent.w < 0.005) { indent.w = 0.0; }
     }
 
     c.pos_r = vec4<f32>(pos, rad);
-    c.vel_int = vec4<f32>(vel, integrity);
-    c.axis_sw = vec4<f32>(axis, swell);
+    c.vel_o2 = vec4<f32>(vel, clamp(o2_sat, 0.05, 0.99));
+    c.axis_atp = vec4<f32>(axis, atp);
     c.omega_ph = vec4<f32>(omega, phase);
     c.deform = deform;
-    c.physio = vec4<f32>(o2_sat, atp, hbs_poly, crenation);
-    c.state = vec4<u32>(new_alive, roul_links, contacts, ghost_a);
+    c.indent = indent;
+    c.state = vec4<u32>(1u, roul_links, contacts, c.state.w);
 
     rbcs_out[cid] = c;
 }

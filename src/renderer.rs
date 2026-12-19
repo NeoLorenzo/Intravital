@@ -7,25 +7,23 @@ struct RenderTargets {
     height: u32,
     _absorb_tex: wgpu::Texture,
     absorb_view: wgpu::TextureView,
-    _optics_tex: wgpu::Texture,
-    optics_view: wgpu::TextureView,
-    _nano_tex: wgpu::Texture,
-    nano_view: wgpu::TextureView,
-    _nano_depth_tex: wgpu::Texture,
-    nano_depth_view: wgpu::TextureView,
+    _front_tex: wgpu::Texture,
+    front_view: wgpu::TextureView,
+    _depth_tex: wgpu::Texture,
+    depth_view: wgpu::TextureView,
     comp_bg: wgpu::BindGroup,
 }
 
 pub struct SlideRenderer {
     cam_buf: wgpu::Buffer,
-    rbc_pipe: wgpu::RenderPipeline,
-    plasma_pipe: wgpu::RenderPipeline,
-    nano_pipe: wgpu::RenderPipeline,
+    rbc_absorb_pipe: wgpu::RenderPipeline,
+    rbc_front_pipe: wgpu::RenderPipeline,
+    pls_absorb_pipe: wgpu::RenderPipeline,
+    pls_front_pipe: wgpu::RenderPipeline,
     comp_pipe: wgpu::RenderPipeline,
 
-    rbc_bgs: [wgpu::BindGroup; 2], // indexed by sim.rbc_ping
+    rbc_bgs: [wgpu::BindGroup; 2],
     plasma_bg: wgpu::BindGroup,
-    nano_bg: wgpu::BindGroup,
 
     bgl_comp: wgpu::BindGroupLayout,
     targets: RenderTargets,
@@ -41,26 +39,27 @@ impl SlideRenderer {
         height: u32,
     ) -> Self {
         let init_cam = CameraUniforms {
-            slide_cam_um: [SLIDE_W_UM * 0.5, SLIDE_H_UM * 0.5],
+            cam_um: [SLIDE_W_UM * 0.5, SLIDE_H_UM * 0.5],
             viewport: [width.max(1) as f32, height.max(1) as f32],
-            nano_cam_local_nm: [NANO_BOX_NM * 0.5; 2],
-            slide_size_um: [SLIDE_W_UM, SLIDE_H_UM],
+            world_size_um: [SLIDE_W_UM, SLIDE_H_UM],
+            world_depth_um: SLIDE_DEPTH_UM,
             px_per_um: 10.5,
-            nano_blend: 0.0,
+            focus_z_um: SLIDE_DEPTH_UM * 0.5,
+            dof_strength: 1.0,
             time: 0.0,
             optics_mode: 0,
-            slide_oxygen: 0.90,
-            hemolysis_frac: 0.0,
-            tonicity: 1.0,
+            sim_mode: 0,
+            heart_phase: 0.0,
+            ambient_o2: 0.92,
             selected_rbc: INVALID_ID,
-            nano_box_nm: NANO_BOX_NM,
             brush_pos_x: 0.0,
             brush_pos_y: 0.0,
             brush_rad_um: 36.0,
             brush_mode: 0,
-            _p0: 0,
-            _p1: 0,
-            _p2: 0,
+            _p0: 0.0,
+            _p1: 0.0,
+            _p2: 0.0,
+            _p3: 0.0,
         };
         let cam_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("camera_uniforms"),
@@ -69,16 +68,22 @@ impl SlideRenderer {
         });
 
         let common = include_str!("shaders/common.wgsl");
-        let load = |label: &str, body: &str| {
+        let vasc = include_str!("shaders/vascular.wgsl");
+        let load = |label: &str, body: &str, with_vasc: bool| {
+            let src = if with_vasc {
+                format!("{common}\n{vasc}\n{body}")
+            } else {
+                format!("{common}\n{body}")
+            };
             device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some(label),
-                source: wgpu::ShaderSource::Wgsl(format!("{common}\n{body}").into()),
+                source: wgpu::ShaderSource::Wgsl(src.into()),
             })
         };
-        let rbc_sh = load("render_rbc3d", include_str!("shaders/render_rbc3d.wgsl"));
-        let pls_sh = load("render_particles", include_str!("shaders/render_particles.wgsl"));
-        let nano_sh = load("render_nano", include_str!("shaders/render_nano.wgsl"));
-        let comp_sh = load("render_composite", include_str!("shaders/render_composite.wgsl"));
+
+        let rbc_sh = load("render_rbc3d", include_str!("shaders/render_rbc3d.wgsl"), false);
+        let pls_sh = load("render_particles", include_str!("shaders/render_particles.wgsl"), false);
+        let comp_sh = load("render_composite", include_str!("shaders/render_composite.wgsl"), true);
 
         let u_ent = |b: u32| wgpu::BindGroupLayoutEntry {
             binding: b,
@@ -119,13 +124,9 @@ impl SlideRenderer {
             label: Some("bgl_pls"),
             entries: &[u_ent(0), ro_buf(1, wgpu::ShaderStages::VERTEX)],
         });
-        let bgl_nano = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("bgl_nano"),
-            entries: &[u_ent(0), ro_buf(1, wgpu::ShaderStages::VERTEX)],
-        });
         let bgl_comp = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("bgl_comp"),
-            entries: &[u_ent(0), tex_ent(1), tex_ent(2), tex_ent(3)],
+            entries: &[u_ent(0), tex_ent(1), tex_ent(2)],
         });
 
         let additive = wgpu::BlendState {
@@ -140,31 +141,56 @@ impl SlideRenderer {
                 operation: wgpu::BlendOperation::Add,
             },
         };
-        let mrt = [
-            Some(wgpu::ColorTargetState {
-                format: wgpu::TextureFormat::Rgba16Float,
-                blend: Some(additive),
-                write_mask: wgpu::ColorWrites::ALL,
-            }),
-            Some(wgpu::ColorTargetState {
-                format: wgpu::TextureFormat::Rgba16Float,
-                blend: Some(additive),
-                write_mask: wgpu::ColorWrites::ALL,
-            }),
-        ];
+
+        let depth_less = Some(wgpu::DepthStencilState {
+            format: wgpu::TextureFormat::Depth32Float,
+            depth_write_enabled: true,
+            depth_compare: wgpu::CompareFunction::Less,
+            stencil: wgpu::StencilState::default(),
+            bias: wgpu::DepthBiasState::default(),
+        });
 
         let pl_rbc = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("pl_rbc"),
             bind_group_layouts: &[&bgl_rbc],
             push_constant_ranges: &[],
         });
-        let rbc_pipe = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("rbc_pipe"),
+        let rbc_absorb_pipe = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("rbc_absorb_pipe"),
             layout: Some(&pl_rbc),
             vertex: wgpu::VertexState { module: &rbc_sh, entry_point: Some("vs_main"), buffers: &[], compilation_options: Default::default() },
-            fragment: Some(wgpu::FragmentState { module: &rbc_sh, entry_point: Some("fs_main"), targets: &mrt, compilation_options: Default::default() }),
+            fragment: Some(wgpu::FragmentState {
+                module: &rbc_sh,
+                entry_point: Some("fs_absorb"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: wgpu::TextureFormat::Rgba16Float,
+                    blend: Some(additive),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
             primitive: wgpu::PrimitiveState::default(),
             depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview: None,
+            cache: None,
+        });
+        let rbc_front_pipe = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("rbc_front_pipe"),
+            layout: Some(&pl_rbc),
+            vertex: wgpu::VertexState { module: &rbc_sh, entry_point: Some("vs_main"), buffers: &[], compilation_options: Default::default() },
+            fragment: Some(wgpu::FragmentState {
+                module: &rbc_sh,
+                entry_point: Some("fs_front"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: wgpu::TextureFormat::Rgba16Float,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: depth_less.clone(),
             multisample: wgpu::MultisampleState::default(),
             multiview: None,
             cache: None,
@@ -175,45 +201,42 @@ impl SlideRenderer {
             bind_group_layouts: &[&bgl_pls],
             push_constant_ranges: &[],
         });
-        let plasma_pipe = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("plasma_pipe"),
+        let pls_absorb_pipe = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("pls_absorb_pipe"),
             layout: Some(&pl_pls),
             vertex: wgpu::VertexState { module: &pls_sh, entry_point: Some("vs_main"), buffers: &[], compilation_options: Default::default() },
-            fragment: Some(wgpu::FragmentState { module: &pls_sh, entry_point: Some("fs_main"), targets: &mrt, compilation_options: Default::default() }),
+            fragment: Some(wgpu::FragmentState {
+                module: &pls_sh,
+                entry_point: Some("fs_absorb"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: wgpu::TextureFormat::Rgba16Float,
+                    blend: Some(additive),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
             primitive: wgpu::PrimitiveState::default(),
             depth_stencil: None,
             multisample: wgpu::MultisampleState::default(),
             multiview: None,
             cache: None,
         });
-
-        let pl_nano = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("pl_nano"),
-            bind_group_layouts: &[&bgl_nano],
-            push_constant_ranges: &[],
-        });
-        let nano_pipe = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("nano_pipe"),
-            layout: Some(&pl_nano),
-            vertex: wgpu::VertexState { module: &nano_sh, entry_point: Some("vs_main"), buffers: &[], compilation_options: Default::default() },
+        let pls_front_pipe = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("pls_front_pipe"),
+            layout: Some(&pl_pls),
+            vertex: wgpu::VertexState { module: &pls_sh, entry_point: Some("vs_main"), buffers: &[], compilation_options: Default::default() },
             fragment: Some(wgpu::FragmentState {
-                module: &nano_sh,
-                entry_point: Some("fs_main"),
+                module: &pls_sh,
+                entry_point: Some("fs_front"),
                 targets: &[Some(wgpu::ColorTargetState {
-                    format: wgpu::TextureFormat::Rgba8Unorm,
+                    format: wgpu::TextureFormat::Rgba16Float,
                     blend: None,
                     write_mask: wgpu::ColorWrites::ALL,
                 })],
                 compilation_options: Default::default(),
             }),
             primitive: wgpu::PrimitiveState::default(),
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: wgpu::TextureFormat::Depth32Float,
-                depth_write_enabled: true,
-                depth_compare: wgpu::CompareFunction::Less,
-                stencil: wgpu::StencilState::default(),
-                bias: wgpu::DepthBiasState::default(),
-            }),
+            depth_stencil: depth_less,
             multisample: wgpu::MultisampleState::default(),
             multiview: None,
             cache: None,
@@ -266,26 +289,18 @@ impl SlideRenderer {
                 wgpu::BindGroupEntry { binding: 1, resource: sim.plasma_buffer().as_entire_binding() },
             ],
         });
-        let nano_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("bg_nano"),
-            layout: &bgl_nano,
-            entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: cam_buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 1, resource: sim.nano_buffer().as_entire_binding() },
-            ],
-        });
 
         let targets = Self::create_targets(device, &bgl_comp, &cam_buf, width.max(1), height.max(1));
 
         Self {
             cam_buf,
-            rbc_pipe,
-            plasma_pipe,
-            nano_pipe,
+            rbc_absorb_pipe,
+            rbc_front_pipe,
+            pls_absorb_pipe,
+            pls_front_pipe,
             comp_pipe,
             rbc_bgs,
             plasma_bg,
-            nano_bg,
             bgl_comp,
             targets,
             target_format,
@@ -313,14 +328,12 @@ impl SlideRenderer {
         };
         let u_rt = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING;
         let absorb_tex = mk("tex_absorb", wgpu::TextureFormat::Rgba16Float, u_rt);
-        let optics_tex = mk("tex_optics", wgpu::TextureFormat::Rgba16Float, u_rt);
-        let nano_tex = mk("tex_nano", wgpu::TextureFormat::Rgba8Unorm, u_rt);
-        let nano_depth_tex = mk("tex_nano_depth", wgpu::TextureFormat::Depth32Float, wgpu::TextureUsages::RENDER_ATTACHMENT);
+        let front_tex = mk("tex_front", wgpu::TextureFormat::Rgba16Float, u_rt);
+        let depth_tex = mk("tex_depth", wgpu::TextureFormat::Depth32Float, wgpu::TextureUsages::RENDER_ATTACHMENT);
 
         let absorb_view = absorb_tex.create_view(&Default::default());
-        let optics_view = optics_tex.create_view(&Default::default());
-        let nano_view = nano_tex.create_view(&Default::default());
-        let nano_depth_view = nano_depth_tex.create_view(&Default::default());
+        let front_view = front_tex.create_view(&Default::default());
+        let depth_view = depth_tex.create_view(&Default::default());
 
         let comp_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("bg_comp"),
@@ -328,8 +341,7 @@ impl SlideRenderer {
             entries: &[
                 wgpu::BindGroupEntry { binding: 0, resource: cam_buf.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&absorb_view) },
-                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&optics_view) },
-                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&nano_view) },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&front_view) },
             ],
         });
 
@@ -338,12 +350,10 @@ impl SlideRenderer {
             height,
             _absorb_tex: absorb_tex,
             absorb_view,
-            _optics_tex: optics_tex,
-            optics_view,
-            _nano_tex: nano_tex,
-            nano_view,
-            _nano_depth_tex: nano_depth_tex,
-            nano_depth_view,
+            _front_tex: front_tex,
+            front_view,
+            _depth_tex: depth_tex,
+            depth_view,
             comp_bg,
         }
     }
@@ -372,61 +382,55 @@ impl SlideRenderer {
 
         let rp_idx = sim.rbc_ping;
 
-        // Pass 1: 10,000 Unique 3D Evans-Fung RBCs + 8,192 Live 3D Platelets/Chylomicrons
+        // Pass 1A: Multi-Layer Additive Beer-Lambert Spectral Light Absorption (ALL overlapping cells!)
         {
             let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("slide_3d_pass"),
-                color_attachments: &[
-                    Some(wgpu::RenderPassColorAttachment {
-                        view: &self.targets.absorb_view,
-                        resolve_target: None,
-                        ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
-                    }),
-                    Some(wgpu::RenderPassColorAttachment {
-                        view: &self.targets.optics_view,
-                        resolve_target: None,
-                        ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
-                    }),
-                ],
+                label: Some("absorb_pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &self.targets.absorb_view,
+                    resolve_target: None,
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
+                })],
                 depth_stencil_attachment: None,
                 occlusion_query_set: None,
                 timestamp_writes: None,
             });
-
-            rp.set_pipeline(&self.rbc_pipe);
+            rp.set_pipeline(&self.rbc_absorb_pipe);
             rp.set_bind_group(0, &self.rbc_bgs[rp_idx], &[]);
             rp.draw(0..6, 0..sim.params.rbc_count);
 
-            rp.set_pipeline(&self.plasma_pipe);
+            rp.set_pipeline(&self.pls_absorb_pipe);
             rp.set_bind_group(0, &self.plasma_bg, &[]);
             rp.draw(0..6, 0..sim.params.plasma_count);
         }
 
-        // Pass 2: Seamless Scale 3 Nanoscale Interior (12,000 5.5nm Hb tetramers + 1,600 ATP)
+        // Pass 1B: Hardware Depth-Tested Front-Surface-Only Pass (KILLS X-RAY GHOSTING!)
         {
             let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("nano_pass"),
+                label: Some("front_depth_pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &self.targets.nano_view,
+                    view: &self.targets.front_view,
                     resolve_target: None,
                     ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
                 })],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: &self.targets.nano_depth_view,
+                    view: &self.targets.depth_view,
                     depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: wgpu::StoreOp::Store }),
                     stencil_ops: None,
                 }),
                 occlusion_query_set: None,
                 timestamp_writes: None,
             });
-            if cam.nano_blend > 0.005 {
-                rp.set_pipeline(&self.nano_pipe);
-                rp.set_bind_group(0, &self.nano_bg, &[]);
-                rp.draw(0..6, 0..(NANO_TOTAL_MOLS * 9));
-            }
+            rp.set_pipeline(&self.rbc_front_pipe);
+            rp.set_bind_group(0, &self.rbc_bgs[rp_idx], &[]);
+            rp.draw(0..6, 0..sim.params.rbc_count);
+
+            rp.set_pipeline(&self.pls_front_pipe);
+            rp.set_bind_group(0, &self.plasma_bg, &[]);
+            rp.draw(0..6, 0..sim.params.plasma_count);
         }
 
-        // Pass 3: Master Beer-Lambert + DIC / Phase-Contrast / Darkfield + Nanoscale Compositor
+        // Pass 2: Master Optical Focus-Plane Bokeh + Beer-Lambert + Anatomical Circulatory Compositor
         {
             let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("composite_pass"),
