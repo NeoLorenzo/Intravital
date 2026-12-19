@@ -1,7 +1,8 @@
-// High-Performance 3D Evans-Fung Human Erythrocyte Renderer (6-8x Faster!)
-// - Closed-form 1-evaluation analytical Evans-Fung path for near-flat discs (|nz| > 0.88)
-// - Tight exact oblate-ellipsoid ray-interval bounding + 10-step march for tilted & edge-on discs
-// - Supports both Still Microscope Slide (10,000 unique RBCs) and Seamless Cellular Zoom inside the 120 mm Heart!
+// Zero-Flicker, Hyper-Realistic 3D Evans-Fung Human Erythrocyte Renderer
+// - Pure WORLD-SPACE rotationally-symmetric Evans-Fung evaluation (ZERO tangent-frame 90-deg snap anywhere on S^2!)
+// - Single unified 18-step tight oblate-ellipsoid ray-marcher + 4-step bisection + exact 6-tap central-difference normals
+// - TRUE physical unstained wet-mount oxy/deoxy-hemoglobin Beer-Lambert extinction (delicate translucent pale amber-rose
+//   for isolated cells, deepening naturally into rich ruby-crimson when stacked in Rouleaux or viewed edge-on!)
 
 @group(0) @binding(0) var<uniform> cam: CameraUniforms;
 @group(0) @binding(1) var<storage, read> rbcs: array<Rbc3D>;
@@ -22,13 +23,18 @@ fn vs_main(
     out.rel_um = vec2<f32>(0.0);
     out.cid = INVALID_ID;
 
-    if (cam.sim_mode != 0u || inst >= MAX_RBCS) { return out; }
-
     let cid = inst;
+    if (cid >= MAX_RBCS) { return out; }
     let c = rbcs[cid];
     if (c.state.x == 0u) { return out; }
-    let rel_c = c.pos_r.xy - cam.cam_um;
-    let rad_pad = c.pos_r.w * 1.24;
+
+    var rel_c = c.pos_r.xy - cam.cam_um;
+    // In Straight Vessel mode, wrap X seamlessly so RBCs near 0 / 760 um never pop at the periodic seam!
+    if (cam.sim_mode == 1u) {
+        rel_c.x = wrap_x_delta(rel_c.x, cam.world_size_um.x);
+    }
+
+    let rad_pad = c.pos_r.w * 1.32;
     let half_vw = (cam.viewport * 0.5) / max(cam.px_per_um, 1e-4) + vec2<f32>(rad_pad);
     if (abs(rel_c.x) > half_vw.x || abs(rel_c.y) > half_vw.y) {
         return out;
@@ -54,9 +60,11 @@ fn smax_inside_min(a: f32, b: f32, k: f32) -> f32 {
     return mix(b, a, h) - k * h * (1.0 - h);
 }
 
-// Fast exact 3D Evans-Fung biconcave disc + soft-body indentation + ATP membrane flicker
-fn eval_rbc_3d(
-    p_local: vec3<f32>,
+// 100% C-infinity Singularity-Free WORLD-SPACE 3D Evans-Fung Biconcave Disc!
+// Depends ONLY on p_w and n_ax -> ZERO tangent-frame flip anywhere on the 3D sphere!
+fn eval_rbc_world(
+    p_w: vec3<f32>,
+    n_ax: vec3<f32>,
     rad: f32,
     deform: vec4<f32>,
     indent: vec4<f32>,
@@ -64,71 +72,57 @@ fn eval_rbc_3d(
     phase: f32,
     time: f32,
 ) -> f32 {
-    let oval = 1.0 + clamp(morph_var, 0.0, 1.0) * 0.10;
-    let sx = (1.0 + clamp(deform.x, -0.25, 0.25)) * oval;
-    let u = p_local.x / sx;
-    let v = p_local.y * sx;
-    let w = p_local.z;
+    // Gentle world-space flow elongation (parachute/slipper stretching along X in shear flow)
+    let sx = 1.0 + clamp(deform.x, -0.22, 0.42);
+    let sy = 1.0 / sqrt(max(sx, 0.6));
+    let p_def = vec3<f32>(p_w.x / sx, p_w.y / sy, p_w.z / sy);
 
-    let r_xy2 = u * u + v * v;
-    let inv_r2 = 1.0 / max(rad * rad, 0.25);
-    if (r_xy2 * inv_r2 > 1.12) { return -(sqrt(r_xy2) - rad); }
+    let w = dot(p_def, n_ax);
+    let r_xy2 = max(0.0, dot(p_def, p_def) - w * w);
+
+    // Subtle per-cell isotropic physiological ATP breathing (~0.6 Hz, 0.3% — smooth, ZERO shimmer!)
+    let flick = 1.0 + 0.003 * sin(time * 3.8 + phase);
+    let r_eff = rad * flick;
+    let inv_r2 = 1.0 / max(r_eff * r_eff, 0.25);
+    if (r_xy2 * inv_r2 > 1.15) {
+        return -(sqrt(r_xy2) - r_eff);
+    }
 
     let r_xy = sqrt(r_xy2);
-    // Subtle physiological ~0.8 Hz nanoscale ATP membrane breathing (ZERO jittery shimmer!)
-    let ang = atan2(v, u);
-    let flick = 1.0 + 0.004 * sin(time * 4.8 + ang * 2.0 + phase) + 0.0025 * sin(time * 7.5 - ang * 3.0 + phase);
-    let r_eff = rad * flick;
     let rho = r_xy / max(r_eff, 0.5);
     if (rho >= 1.0) { return -(rho - 1.0) * r_eff; }
 
     let r2 = rho * rho;
     let root = sqrt(max(0.0, 1.0 - r2));
+    // Exact Evans & Fung (1972) human erythrocyte biconcave profile:
+    // Dimple center ~0.81 um, maximum rim thickness ~2.58 um at rho ~ 0.72!
     let h_evans = 0.5 * r_eff * root * (0.207 + 2.003 * r2 - 1.123 * r2 * r2);
-    let h_half = h_evans * (1.0 - deform.w * 0.12);
+    let h_half = h_evans * (1.0 - deform.w * 0.10);
 
-    let cup_amt = deform.z * 0.62 + max(0.0, morph_var - 0.55) * 0.35;
+    // Parachute / stomatocyte cupping in tight capillary flow
+    let cup_amt = deform.z * 0.78 + max(0.0, morph_var - 0.55) * 0.28;
     var inside_val = h_half - abs(w - cup_amt * (1.0 - r2));
 
+    // Smooth WORLD-SPACE soft-body contact indentation facet (ZERO frame-flipping!)
     if (indent.w > 0.015) {
-        let proj = dot(p_local, indent.xyz);
-        let n_comp = abs(indent.z);
+        let proj = dot(p_w, indent.xyz);
+        let n_comp = abs(dot(indent.xyz, n_ax));
         let reach = mix(r_eff, RBC_THICK_UM * 0.54, n_comp * n_comp);
         inside_val = smax_inside_min(inside_val, (reach - indent.w) - proj, 0.55);
     }
     return inside_val;
 }
 
-// Ultra-fast ray-disc integration:
-// - Closed-form 1-eval analytical path for flat discs (|nz| > 0.88)
-// - Exact oblate-ellipsoid Z-slab clipping + 10-step march for tilted/edge-on discs!
-fn march_rbc_fast(
+// Unified 18-step exact oblate-ellipsoid ray-marcher (ZERO branch-switching pop at any angle!)
+fn march_rbc_exact(
     rel_um: vec2<f32>,
     c: Rbc3D,
-    u_ax: vec3<f32>,
-    v_ax: vec3<f32>,
     n_ax: vec3<f32>,
     need_front: bool,
 ) -> vec4<f32> {
     let rad = c.pos_r.w;
-
-    // FAST PATH 1: Flat RBC (|nz| > 0.96 -> viewing ray aligns with disc normal, ZERO visual pop at threshold!)
-    let anz = abs(n_ax.z);
-    if (anz > 0.96 && c.indent.w < 0.015) {
-        let p_w = vec3<f32>(rel_um, 0.0);
-        let p_loc = vec3<f32>(dot(p_w, u_ax), dot(p_w, v_ax), 0.0);
-        let h_half = eval_rbc_3d(p_loc, rad, c.deform, c.indent, c.traits.y, c.omega_ph.w, cam.time);
-        if (h_half <= 0.008) { return vec4<f32>(0.0); }
-        let inv_cos = 1.0 / anz;
-        let path_len = 2.0 * h_half * inv_cos;
-        let front_z = h_half * inv_cos;
-        return vec4<f32>(rel_um, front_z, path_len);
-    }
-
-    // FAST PATH 2: Exact tight oblate-ellipsoid ray intersection [t_lo, t_hi]!
-    // Immediately discards empty corners & cuts step span 2.5-3x tighter than a sphere!
-    let R_b = rad * 1.18;
-    let H_b = 1.58;
+    let R_b = rad * (1.20 + max(0.0, c.deform.x) * 0.5);
+    let H_b = 1.85 + c.deform.z * 0.65;
     let inv_R2 = 1.0 / (R_b * R_b);
     let k_aniso = (1.0 / (H_b * H_b)) - inv_R2;
     let p0 = vec3<f32>(rel_um, 0.0);
@@ -147,7 +141,7 @@ fn march_rbc_fast(
     let span = t_hi - t_lo;
     if (span <= 0.02) { return vec4<f32>(0.0); }
 
-    let steps = 10;
+    let steps = 18;
     let dt = span / f32(steps);
 
     var path_len = 0.0;
@@ -159,8 +153,7 @@ fn march_rbc_fast(
     for (var i = 0; i < steps; i = i + 1) {
         let t = t_hi - (f32(i) + 0.5) * dt;
         let p_w = vec3<f32>(rel_um, t);
-        let p_loc = vec3<f32>(dot(p_w, u_ax), dot(p_w, v_ax), dot(p_w, n_ax));
-        let val = eval_rbc_3d(p_loc, rad, c.deform, c.indent, c.traits.y, c.omega_ph.w, cam.time);
+        let val = eval_rbc_world(p_w, n_ax, rad, c.deform, c.indent, c.traits.y, c.omega_ph.w, cam.time);
 
         if (val > 0.0) {
             if (prev_val <= 0.0) {
@@ -171,11 +164,9 @@ fn march_rbc_fast(
                     if (need_front) {
                         var ta = prev_t;
                         var tb = t;
-                        for (var b = 0; b < 2; b = b + 1) {
+                        for (var b = 0; b < 4; b = b + 1) {
                             let tm = 0.5 * (ta + tb);
-                            let pm = vec3<f32>(rel_um, tm);
-                            let pm_loc = vec3<f32>(dot(pm, u_ax), dot(pm, v_ax), dot(pm, n_ax));
-                            let vm = eval_rbc_3d(pm_loc, rad, c.deform, c.indent, c.traits.y, c.omega_ph.w, cam.time);
+                            let vm = eval_rbc_world(vec3<f32>(rel_um, tm), n_ax, rad, c.deform, c.indent, c.traits.y, c.omega_ph.w, cam.time);
                             if (vm > 0.0) { tb = tm; } else { ta = tm; }
                         }
                         front_p = vec3<f32>(rel_um, 0.5 * (ta + tb));
@@ -202,23 +193,28 @@ fn fs_absorb(in: VsOut) -> @location(0) vec4<f32> {
     let c = rbcs[cid];
     if (c.state.x == 0u) { discard; }
 
-    let axis = normalize(c.axis_atp.xyz + vec3<f32>(0.0, 0.0, 1e-5));
-    let basis = disc_basis(axis);
-    let hit = march_rbc_fast(in.rel_um, c, basis[0], basis[1], basis[2], false);
+    let n_ax = normalize(c.axis_atp.xyz + vec3<f32>(0.0, 0.0, 1e-6));
+    let hit = march_rbc_exact(in.rel_um, c, n_ax, false);
     let path_len = hit.w;
-    if (path_len <= 0.015) { discard; }
+    if (path_len <= 0.012) { discard; }
 
+    // TRUE physical Beer-Lambert extinction of unstained living human hemoglobin (330 g/L):
+    // - Single isolated face-on disc (~2.2 um rim, ~0.8 um center): translucent pale warm amber-straw / soft peach-rose!
+    // - Stacked Rouleaux (~8-12 um) or Edge-On disc (~7.8 um): deepens naturally to rich cherry-ruby!
+    // - Deoxygenated blood shifts smoothly toward deeper muted purple-burgundy!
     let o2 = clamp(c.vel_o2.w, 0.0, 1.0);
     let mchc = c.traits.w;
-    let mu_oxy   = vec3<f32>(0.055, 0.42, 0.62);
-    let mu_deoxy = vec3<f32>(0.34,  0.74, 0.48);
+    let mu_oxy   = vec3<f32>(0.022, 0.145, 0.255);
+    let mu_deoxy = vec3<f32>(0.155, 0.285, 0.215);
     var mu = mix(mu_deoxy, mu_oxy, o2);
     if (c.traits.y < -0.5) {
-        mu += vec3<f32>(0.07, 0.06, -0.05);
+        // Rare reticulocyte (~1.5%): slight polychromatic blue-gray shift
+        mu += vec3<f32>(0.032, 0.026, -0.022);
     }
 
-    let opt_depth = mu * (path_len * 0.58 * mchc);
-    return vec4<f32>(opt_depth, path_len * 0.25);
+    let opt_depth = mu * (path_len * mchc);
+    // alpha stores optical path length (proportional to phase retardation for Phase Contrast & refractive halo!)
+    return vec4<f32>(opt_depth, path_len * 0.24);
 }
 
 struct FrontOut {
@@ -233,45 +229,48 @@ fn fs_front(in: VsOut) -> FrontOut {
     let c = rbcs[cid];
     if (c.state.x == 0u) { discard; }
 
-    let axis = normalize(c.axis_atp.xyz + vec3<f32>(0.0, 0.0, 1e-5));
-    let basis = disc_basis(axis);
-    let u_ax = basis[0];
-    let v_ax = basis[1];
-    let n_ax = basis[2];
-
-    let hit = march_rbc_fast(in.rel_um, c, u_ax, v_ax, n_ax, true);
+    let n_ax = normalize(c.axis_atp.xyz + vec3<f32>(0.0, 0.0, 1e-6));
+    let hit = march_rbc_exact(in.rel_um, c, n_ax, true);
     let path_len = hit.w;
-    let front_p = hit.xyz;
-    if (path_len <= 0.015) { discard; }
+    let fp = hit.xyz;
+    if (path_len <= 0.012) { discard; }
 
-    // 3-tap forward finite difference (4 evals instead of 6!) for crisp 3D surface normal
+    // Exact 6-tap central-difference 3D surface normal (ZERO forward-diff bias or shimmer!)
     let rad = c.pos_r.w;
-    let eps = 0.14;
-    let fp_loc = vec3<f32>(dot(front_p, u_ax), dot(front_p, v_ax), dot(front_p, n_ax));
-    let f0 = eval_rbc_3d(fp_loc, rad, c.deform, c.indent, c.traits.y, c.omega_ph.w, cam.time);
-    let fx = eval_rbc_3d(fp_loc + vec3<f32>(eps, 0.0, 0.0), rad, c.deform, c.indent, c.traits.y, c.omega_ph.w, cam.time) - f0;
-    let fy = eval_rbc_3d(fp_loc + vec3<f32>(0.0, eps, 0.0), rad, c.deform, c.indent, c.traits.y, c.omega_ph.w, cam.time) - f0;
-    let fz = eval_rbc_3d(fp_loc + vec3<f32>(0.0, 0.0, eps), rad, c.deform, c.indent, c.traits.y, c.omega_ph.w, cam.time) - f0;
+    let eps = 0.09;
+    let gx = eval_rbc_world(fp + vec3<f32>(eps, 0.0, 0.0), n_ax, rad, c.deform, c.indent, c.traits.y, c.omega_ph.w, cam.time)
+           - eval_rbc_world(fp - vec3<f32>(eps, 0.0, 0.0), n_ax, rad, c.deform, c.indent, c.traits.y, c.omega_ph.w, cam.time);
+    let gy = eval_rbc_world(fp + vec3<f32>(0.0, eps, 0.0), n_ax, rad, c.deform, c.indent, c.traits.y, c.omega_ph.w, cam.time)
+           - eval_rbc_world(fp - vec3<f32>(0.0, eps, 0.0), n_ax, rad, c.deform, c.indent, c.traits.y, c.omega_ph.w, cam.time);
+    let gz = eval_rbc_world(fp + vec3<f32>(0.0, 0.0, eps), n_ax, rad, c.deform, c.indent, c.traits.y, c.omega_ph.w, cam.time)
+           - eval_rbc_world(fp - vec3<f32>(0.0, 0.0, eps), n_ax, rad, c.deform, c.indent, c.traits.y, c.omega_ph.w, cam.time);
+    let n_world = normalize(-vec3<f32>(gx, gy, gz) + vec3<f32>(0.0, 0.0, 1e-5));
 
-    let n_loc = normalize(-vec3<f32>(fx, fy, fz) + vec3<f32>(0.0, 0.0, 1e-4));
-    let n_world = normalize(u_ax * n_loc.x + v_ax * n_loc.y + n_ax * n_loc.z + vec3<f32>(0.0, 0.0, 1e-4));
+    let front_z = c.pos_r.z + fp.z;
+    let depth_ndc = clamp(1.0 - (front_z + 4.0) / (cam.world_depth_um + 12.0), 0.001, 0.999);
 
-    let front_z = c.pos_r.z + front_p.z;
-    let depth_ndc = clamp(1.0 - (front_z + 4.0) / (cam.world_depth_um + 10.0), 0.001, 0.999);
+    // Continuous signed defocus relative to the optical focal plane Focus Z
+    let signed_defocus = clamp((front_z - cam.focus_z_um) / 6.5, -1.6, 1.6);
+    let focus_sharp = exp(-signed_defocus * signed_defocus * 0.72 * cam.dof_strength);
 
-    let signed_defocus = clamp((front_z - cam.focus_z_um) / 6.5, -1.5, 1.5);
-    let focus_sharp = exp(-signed_defocus * signed_defocus * 0.75 * cam.dof_strength);
+    // Biconcave diverging-lens optical curvature:
+    // Positive in the concave central dimple (rho < 0.55), negative on the convex outer rim!
+    let w_p = dot(fp, n_ax);
+    let rho_p = sqrt(max(0.0, dot(fp, fp) - w_p * w_p)) / max(rad, 0.5);
+    let face_vis = abs(n_ax.z);
+    let lens_sign = (smoothstep(0.62, 0.18, rho_p) - 0.55 * smoothstep(0.55, 0.94, rho_p)) * face_vis;
 
-    let graz = pow(clamp(1.0 - abs(n_world.z), 0.0, 1.0), 2.1);
+    let graz = pow(clamp(1.0 - abs(n_world.z), 0.0, 1.0), 2.0);
     let light_dir = normalize(vec3<f32>(-0.62, -0.62, 0.48));
-    let dic = clamp(dot(n_world.xy, light_dir.xy), -1.0, 1.0) * (0.48 + 0.52 * graz) * focus_sharp;
+    let dic = clamp(dot(n_world.xy, light_dir.xy), -1.0, 1.0) * (0.45 + 0.55 * graz) * focus_sharp;
 
     let rim = graz * focus_sharp;
-    let df_scatter = (graz * 1.15 + smoothstep(0.35, 2.2, path_len) * 0.24) * (0.6 + 0.4 * focus_sharp);
-    let a_val = select(df_scatter, df_scatter + 4.0, cid == cam.selected_rbc);
+    // Pack lens_sign + selection flag cleanly into alpha (no extra render target needed!)
+    let sel_offset = select(0.0, 8.0, cid == cam.selected_rbc);
+    let a_packed = (lens_sign + 2.0) + sel_offset; // [1.45..3.0] unselected, [9.45..11.0] selected
 
     var out: FrontOut;
-    out.front = vec4<f32>(dic, rim, signed_defocus, a_val);
+    out.front = vec4<f32>(dic, rim, signed_defocus, a_packed);
     out.depth = depth_ndc;
     return out;
 }

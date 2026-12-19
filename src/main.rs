@@ -5,7 +5,7 @@ mod types;
 
 use crate::app::build_camera_uniforms;
 use crate::renderer::SlideRenderer;
-use crate::sim::{cardiac_phase_label, Simulation};
+use crate::sim::Simulation;
 use crate::types::*;
 use std::time::Instant;
 
@@ -43,8 +43,8 @@ fn run_headless(seconds: f64, capture_dir: Option<String>) {
     let w = 1440u32;
     let h = 900u32;
 
-    // 1. Verify MODE 0: SMOOTH HIGH-PERFORMANCE STILL MICROSCOPE SLIDE
-    let mut sim = Simulation::new(&device, &queue, 2026_0901, SimMode::StillSlide);
+    // 1. Verify MODE 0: HYPER-REALISTIC STILL MICROSCOPE SLIDE (10,000 3D RBCs, Zero Flicker!)
+    let mut sim = Simulation::new(&device, &queue, 2026_1001, SimMode::StillSlide);
     let mut renderer = SlideRenderer::new(&device, &sim, wgpu::TextureFormat::Rgba8Unorm, w, h);
 
     let frames = (seconds * 60.0).round().max(30.0) as u32;
@@ -68,7 +68,7 @@ fn run_headless(seconds: f64, capture_dir: Option<String>) {
         st_slide.mean_o2_pct
     );
 
-    let cam_slide = build_camera_uniforms(SimMode::StillSlide, 400.0, 250.0, 10.5, 8.0, w as f32, h as f32, &sim.params, 0, 0);
+    let cam_slide = build_camera_uniforms(SimMode::StillSlide, 400.0, 250.0, 12.0, 8.0, w as f32, h as f32, &sim.params, 0);
     let tex_bench = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("bench_rt"),
         size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
@@ -91,81 +91,43 @@ fn run_headless(seconds: f64, capture_dir: Option<String>) {
     if let Some(ref dir) = capture_dir {
         renderer.render_to_png(&device, &queue, &sim, &cam_slide, w, h, &format!("{dir}/slide_field.png")).expect("slide_field");
         println!("Saved {dir}/slide_field.png");
+        let cam_dic = build_camera_uniforms(SimMode::StillSlide, 400.0, 250.0, 20.0, 8.0, w as f32, h as f32, &sim.params, 1);
+        renderer.render_to_png(&device, &queue, &sim, &cam_dic, w, h, &format!("{dir}/slide_dic.png")).expect("slide_dic");
+        println!("Saved {dir}/slide_dic.png");
     }
 
-    // 2. Verify MODE 1: CLOSED-LOOP 2D NAVIER-STOKES CIRCULATORY SYSTEM (exact 72 BPM = 1.2 beats/sec!)
-    sim.set_mode_and_reset(&device, &queue, SimMode::HeartCirculatory, 2026_0902);
-    let start_phase = sim.params.heart_phase;
+    // 2. Verify MODE 1: STRAIGHT 21:1 SIDE-CUT VESSEL / CAPILLARY (3,200 3D RBCs, Plaques & Flow!)
+    sim.set_mode_and_reset(&device, &queue, SimMode::ArterioleVessel, 2026_1002);
     let t1 = Instant::now();
-    // Simulate 2.500s real-time @ 72 BPM = exact 3.000 beats!
-    let heart_frames = 150u32;
-    for _ in 0..heart_frames {
-        sim.step_seconds(&device, &queue, 2.5 / heart_frames as f64);
+    for _ in 0..frames {
+        sim.step_seconds(&device, &queue, 1.0 / 60.0);
     }
     device.poll(wgpu::Maintain::Wait);
-    let dt_heart = t1.elapsed().as_secs_f64();
-    let end_phase = sim.params.heart_phase;
-    let st_heart = sim.read_stats(&device, &queue);
+    let dt_v = t1.elapsed().as_secs_f64();
+    let st_v = sim.read_stats(&device, &queue);
     println!(
-        "[Closed-Loop Navier-Stokes CFD] 2.500s real-time @ 72 BPM (exact 3.000 beats; phase {:.4} -> {:.4}) in {:.3}s ({:.2} ms/frame)",
-        start_phase, end_phase, dt_heart, (dt_heart * 1000.0) / heart_frames as f64
-    );
-    println!(
-        "  48,000 tracers: peak_jet={:.0} cm/s | mean_flow={:.0} cm/s",
-        st_heart.max_flow_cm_s, st_heart.mean_flow_cm_s
-    );
-    println!(
-        "  Live Pressures: LV={:.0} Ao={:.0} RV={:.0} PA={:.0} mmHg | Valves FSI: Tr={:.0}% Pu={:.0}% Mi={:.0}% Ao={:.0}%",
-        st_heart.valves.chamber_p[0], st_heart.valves.chamber_p[1],
-        st_heart.valves.chamber_p[2], st_heart.valves.chamber_p[3],
-        st_heart.valves.open_frac[0] * 100.0, st_heart.valves.open_frac[1] * 100.0,
-        st_heart.valves.open_frac[2] * 100.0, st_heart.valves.open_frac[3] * 100.0,
+        "[21:1 Vessel Healthy Compute] {:.2}s sim in {:.3}s ({:.2} ms/frame) | RBCs={} | peak={:.0} um/s | avg={:.0} um/s | Q={:.0}%",
+        seconds, dt_v, (dt_v * 1000.0) / frames as f64, st_v.intact_rbcs, st_v.max_speed_um_s, st_v.mean_speed_um_s, sim.params.flow_q_scale * 100.0
     );
 
     if let Some(ref dir) = capture_dir {
-        // Advance naturally to Rapid Ventricular Ejection (phase ~ 0.28)
-        let mut guard = 0u32;
-        while !(sim.params.heart_phase >= 0.26 && sim.params.heart_phase <= 0.31) && guard < 120 {
-            sim.step_seconds(&device, &queue, 1.0 / 60.0);
-            guard += 1;
-        }
-        let st_sys = sim.read_stats(&device, &queue);
-        let lbl_s = cardiac_phase_label(sim.params.heart_phase);
-        println!(
-            "  Systole ({lbl_s}): LV={:.0} Ao={:.0} RV={:.0} PA={:.0} mmHg | Valves Tr={:.0}% Pu={:.0}% Mi={:.0}% Ao={:.0}% | jet={:.0} cm/s",
-            st_sys.valves.chamber_p[0], st_sys.valves.chamber_p[1],
-            st_sys.valves.chamber_p[2], st_sys.valves.chamber_p[3],
-            st_sys.valves.open_frac[0] * 100.0, st_sys.valves.open_frac[1] * 100.0,
-            st_sys.valves.open_frac[2] * 100.0, st_sys.valves.open_frac[3] * 100.0,
-            st_sys.max_flow_cm_s
-        );
-        let cam_full = build_camera_uniforms(SimMode::HeartCirculatory, 170.0, 105.0, 4.1, 8.0, w as f32, h as f32, &sim.params, 0, 0);
-        renderer.render_to_png(&device, &queue, &sim, &cam_full, w, h, &format!("{dir}/circ_systole.png")).expect("circ_systole");
-        println!("Saved {dir}/circ_systole.png");
+        let cam_v_full = build_camera_uniforms(SimMode::ArterioleVessel, 380.0, VESSEL_CENTER_Y_UM as f64, 1.92, sim.params.world_depth * 0.5, w as f32, h as f32, &sim.params, 0);
+        renderer.render_to_png(&device, &queue, &sim, &cam_v_full, w, h, &format!("{dir}/vessel_full.png")).expect("vessel_full");
+        println!("Saved {dir}/vessel_full.png");
 
-        let cam_pres = build_camera_uniforms(SimMode::HeartCirculatory, 170.0, 105.0, 4.1, 8.0, w as f32, h as f32, &sim.params, 0, 2);
-        renderer.render_to_png(&device, &queue, &sim, &cam_pres, w, h, &format!("{dir}/circ_pressure.png")).expect("circ_pressure");
-        println!("Saved {dir}/circ_pressure.png");
-
-        // Advance naturally to Rapid Passive Filling (phase ~ 0.65)
-        let mut guard2 = 0u32;
-        while !(sim.params.heart_phase >= 0.63 && sim.params.heart_phase <= 0.68) && guard2 < 120 {
+        // Now apply a 68% Focal Atherosclerotic Plaque and run 1.0s to verify Venturi jet & Parachute squeezing!
+        sim.set_focal_plaque(&queue, 0.68);
+        for _ in 0..60 {
             sim.step_seconds(&device, &queue, 1.0 / 60.0);
-            guard2 += 1;
         }
-        let st_dia = sim.read_stats(&device, &queue);
-        let lbl_d = cardiac_phase_label(sim.params.heart_phase);
+        let st_pl = sim.read_stats(&device, &queue);
         println!(
-            "  Diastole ({lbl_d}): LV={:.0} Ao={:.0} RV={:.0} PA={:.0} mmHg | Valves Tr={:.0}% Pu={:.0}% Mi={:.0}% Ao={:.0}% | jet={:.0} cm/s",
-            st_dia.valves.chamber_p[0], st_dia.valves.chamber_p[1],
-            st_dia.valves.chamber_p[2], st_dia.valves.chamber_p[3],
-            st_dia.valves.open_frac[0] * 100.0, st_dia.valves.open_frac[1] * 100.0,
-            st_dia.valves.open_frac[2] * 100.0, st_dia.valves.open_frac[3] * 100.0,
-            st_dia.max_flow_cm_s
+            "[21:1 Vessel 68% Plaque] min_lumen={:.1} um | Q={:.0}% | peak_throat={:.0} um/s | parachutes={}",
+            sim.params.min_lumen_um, sim.params.flow_q_scale * 100.0, st_pl.max_speed_um_s, st_pl.parachutes
         );
-        let cam_valves = build_camera_uniforms(SimMode::HeartCirculatory, 168.0, 108.0, 8.2, 8.0, w as f32, h as f32, &sim.params, 0, 0);
-        renderer.render_to_png(&device, &queue, &sim, &cam_valves, w, h, &format!("{dir}/heart_valves_diastole.png")).expect("heart_valves_diastole");
-        println!("Saved {dir}/heart_valves_diastole.png");
+        let cam_pl = build_camera_uniforms(SimMode::ArterioleVessel, 380.0, VESSEL_CENTER_Y_UM as f64, 8.8, sim.params.world_depth * 0.5, w as f32, h as f32, &sim.params, 0);
+        renderer.render_to_png(&device, &queue, &sim, &cam_pl, w, h, &format!("{dir}/vessel_plaque.png")).expect("vessel_plaque");
+        println!("Saved {dir}/vessel_plaque.png");
     }
 }
 

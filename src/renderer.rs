@@ -11,23 +11,19 @@ struct RenderTargets {
     front_view: wgpu::TextureView,
     _depth_tex: wgpu::Texture,
     depth_view: wgpu::TextureView,
-    _parcel_tex: wgpu::Texture,
-    parcel_view: wgpu::TextureView,
     comp_bg: wgpu::BindGroup,
 }
 
 pub struct SlideRenderer {
     cam_buf: wgpu::Buffer,
+    lin_sampler: wgpu::Sampler,
     rbc_absorb_pipe: wgpu::RenderPipeline,
     rbc_front_pipe: wgpu::RenderPipeline,
     pls_absorb_pipe: wgpu::RenderPipeline,
-    pls_front_pipe: wgpu::RenderPipeline,
-    parcel_pipe: wgpu::RenderPipeline,
     comp_pipe: wgpu::RenderPipeline,
 
     rbc_bgs: [wgpu::BindGroup; 2],
     plasma_bg: wgpu::BindGroup,
-    parcel_bg: wgpu::BindGroup,
 
     bgl_comp: wgpu::BindGroupLayout,
     targets: RenderTargets,
@@ -43,26 +39,23 @@ impl SlideRenderer {
         height: u32,
     ) -> Self {
         let init_cam = CameraUniforms {
-            cam_um: [SLIDE_W_UM * 0.5, SLIDE_H_UM * 0.5],
+            cam_um: [VESSEL_LEN_UM * 0.5, VESSEL_CENTER_Y_UM],
             viewport: [width.max(1) as f32, height.max(1) as f32],
-            heart_cam_mm: [HEART_WORLD_W_MM * 0.5, HEART_WORLD_H_MM * 0.5],
-            world_size_um: [SLIDE_W_UM, SLIDE_H_UM],
-            px_per_um: 10.5,
-            px_per_mm: 4.0,
-            world_depth_um: SLIDE_DEPTH_UM,
-            focus_z_um: SLIDE_DEPTH_UM * 0.5,
-            dof_strength: 1.0,
+            world_size_um: [VESSEL_LEN_UM, VESSEL_STAGE_H_UM],
+            px_per_um: 2.0,
+            world_depth_um: VESSEL_BASE_R_UM * 2.4,
+            focus_z_um: VESSEL_BASE_R_UM * 1.2,
+            dof_strength: 0.0,
             time: 0.0,
             optics_mode: 0,
             sim_mode: 1,
-            heart_phase: 0.24,
-            heart_bpm: 72.0,
             selected_rbc: INVALID_ID,
-            fluid_viz_mode: 0,
             brush_pos_x: 0.0,
             brush_pos_y: 0.0,
             brush_rad_um: 36.0,
             brush_mode: 0,
+            vessel_tone: 1.0,
+            heart_phase: 0.2,
         };
         let cam_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("camera_uniforms"),
@@ -70,24 +63,27 @@ impl SlideRenderer {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
 
+        let lin_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("lin_sampler"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+
         let common = include_str!("shaders/common.wgsl");
-        let heart = include_str!("shaders/heart_anatomy.wgsl");
-        let load = |label: &str, body: &str, with_heart: bool| {
-            let src = if with_heart {
-                format!("{common}\n{heart}\n{body}")
-            } else {
-                format!("{common}\n{body}")
-            };
+        let load = |label: &str, body: &str| {
+            let src = format!("{common}\n{body}");
             device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some(label),
                 source: wgpu::ShaderSource::Wgsl(src.into()),
             })
         };
 
-        let rbc_sh = load("render_rbc3d", include_str!("shaders/render_rbc3d.wgsl"), false);
-        let pls_sh = load("render_particles", include_str!("shaders/render_particles.wgsl"), false);
-        let prc_sh = load("render_parcels", include_str!("shaders/render_parcels.wgsl"), false);
-        let comp_sh = load("render_composite", include_str!("shaders/render_composite.wgsl"), true);
+        let rbc_sh = load("render_rbc3d", include_str!("shaders/render_rbc3d.wgsl"));
+        let pls_sh = load("render_particles", include_str!("shaders/render_particles.wgsl"));
+        let comp_sh = load("render_composite", include_str!("shaders/render_composite.wgsl"));
 
         let u_ent = |b: u32| wgpu::BindGroupLayoutEntry {
             binding: b,
@@ -105,7 +101,7 @@ impl SlideRenderer {
             binding: b,
             visibility: wgpu::ShaderStages::FRAGMENT,
             ty: wgpu::BindingType::Texture {
-                sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                sample_type: wgpu::TextureSampleType::Float { filterable: true },
                 view_dimension: wgpu::TextureViewDimension::D2,
                 multisampled: false,
             },
@@ -120,20 +116,19 @@ impl SlideRenderer {
             label: Some("bgl_pls"),
             entries: &[u_ent(0), ro_buf(1, wgpu::ShaderStages::VERTEX)],
         });
-        let bgl_prc = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("bgl_prc"),
-            entries: &[u_ent(0), ro_buf(1, wgpu::ShaderStages::VERTEX)],
-        });
         let bgl_comp = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("bgl_comp"),
             entries: &[
                 u_ent(0),
                 tex_ent(1),
                 tex_ent(2),
-                tex_ent(3),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
                 ro_buf(4, wgpu::ShaderStages::FRAGMENT),
-                ro_buf(5, wgpu::ShaderStages::FRAGMENT),
-                ro_buf(6, wgpu::ShaderStages::FRAGMENT),
             ],
         });
 
@@ -174,10 +169,8 @@ impl SlideRenderer {
         };
 
         let rbc_absorb_pipe = mk_rp("rbc_absorb", &bgl_rbc, &rbc_sh, "fs_absorb", wgpu::TextureFormat::Rgba16Float, Some(additive), None);
-        let rbc_front_pipe = mk_rp("rbc_front", &bgl_rbc, &rbc_sh, "fs_front", wgpu::TextureFormat::Rgba16Float, None, Some(depth_st.clone()));
+        let rbc_front_pipe = mk_rp("rbc_front", &bgl_rbc, &rbc_sh, "fs_front", wgpu::TextureFormat::Rgba16Float, None, Some(depth_st));
         let pls_absorb_pipe = mk_rp("pls_absorb", &bgl_pls, &pls_sh, "fs_absorb", wgpu::TextureFormat::Rgba16Float, Some(additive), None);
-        let pls_front_pipe = mk_rp("pls_front", &bgl_pls, &pls_sh, "fs_front", wgpu::TextureFormat::Rgba16Float, None, Some(depth_st));
-        let parcel_pipe = mk_rp("parcel_pipe", &bgl_prc, &prc_sh, "fs_main", wgpu::TextureFormat::Rgba16Float, Some(additive), None);
         let comp_pipe = mk_rp("comp_pipe", &bgl_comp, &comp_sh, "fs_main", target_format, None, None);
 
         let mk_bg2 = |label: &str, layout: &wgpu::BindGroupLayout, b1: &wgpu::Buffer| {
@@ -196,21 +189,18 @@ impl SlideRenderer {
             mk_bg2("rbc_bg_b", &bgl_rbc, &sim.rbcs_b),
         ];
         let plasma_bg = mk_bg2("plasma_bg", &bgl_pls, &sim.plasma_buf);
-        let parcel_bg = mk_bg2("parcel_bg", &bgl_prc, &sim.parcels_buf);
 
-        let targets = Self::create_targets(device, &bgl_comp, &cam_buf, sim, width.max(1), height.max(1));
+        let targets = Self::create_targets(device, &bgl_comp, &cam_buf, &lin_sampler, sim, width.max(1), height.max(1));
 
         Self {
             cam_buf,
+            lin_sampler,
             rbc_absorb_pipe,
             rbc_front_pipe,
             pls_absorb_pipe,
-            pls_front_pipe,
-            parcel_pipe,
             comp_pipe,
             rbc_bgs,
             plasma_bg,
-            parcel_bg,
             bgl_comp,
             targets,
             target_format,
@@ -221,6 +211,7 @@ impl SlideRenderer {
         device: &wgpu::Device,
         bgl_comp: &wgpu::BindGroupLayout,
         cam_buf: &wgpu::Buffer,
+        lin_sampler: &wgpu::Sampler,
         sim: &Simulation,
         width: u32,
         height: u32,
@@ -242,7 +233,6 @@ impl SlideRenderer {
         let (_absorb_tex, absorb_view) = mk_tex("absorb_tex", wgpu::TextureFormat::Rgba16Float);
         let (_front_tex, front_view) = mk_tex("front_tex", wgpu::TextureFormat::Rgba16Float);
         let (_depth_tex, depth_view) = mk_tex("depth_tex", wgpu::TextureFormat::Depth32Float);
-        let (_parcel_tex, parcel_view) = mk_tex("parcel_tex", wgpu::TextureFormat::Rgba16Float);
 
         let comp_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("comp_bg"),
@@ -251,10 +241,8 @@ impl SlideRenderer {
                 wgpu::BindGroupEntry { binding: 0, resource: cam_buf.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&absorb_view) },
                 wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&front_view) },
-                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&parcel_view) },
-                wgpu::BindGroupEntry { binding: 4, resource: sim.fluid_vel_a.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 5, resource: sim.fluid_pres_buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 6, resource: sim.valve_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::Sampler(lin_sampler) },
+                wgpu::BindGroupEntry { binding: 4, resource: sim.plaque_buf.as_entire_binding() },
             ],
         });
 
@@ -267,8 +255,6 @@ impl SlideRenderer {
             front_view,
             _depth_tex,
             depth_view,
-            _parcel_tex,
-            parcel_view,
             comp_bg,
         }
     }
@@ -277,7 +263,7 @@ impl SlideRenderer {
         let w = width.max(1);
         let h = height.max(1);
         if self.targets.width != w || self.targets.height != h {
-            self.targets = Self::create_targets(device, &self.bgl_comp, &self.cam_buf, sim, w, h);
+            self.targets = Self::create_targets(device, &self.bgl_comp, &self.cam_buf, &self.lin_sampler, sim, w, h);
         }
     }
 
@@ -295,57 +281,12 @@ impl SlideRenderer {
         self.resize(device, sim, width, height);
         queue.write_buffer(&self.cam_buf, 0, bytemuck::bytes_of(cam));
 
-        if cam.sim_mode == 0 {
-            let rbc_bg = &self.rbc_bgs[sim.rbc_ping];
-            {
-                let mut rp = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("absorb_pass"),
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: &self.targets.absorb_view,
-                        resolve_target: None,
-                        ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
-                    })],
-                    depth_stencil_attachment: None,
-                    timestamp_writes: None,
-                    occlusion_query_set: None,
-                });
-                rp.set_pipeline(&self.rbc_absorb_pipe);
-                rp.set_bind_group(0, rbc_bg, &[]);
-                rp.draw(0..6, 0..sim.params.rbc_count);
-
-                rp.set_pipeline(&self.pls_absorb_pipe);
-                rp.set_bind_group(0, &self.plasma_bg, &[]);
-                rp.draw(0..6, 0..sim.params.plasma_count);
-            }
-            {
-                let mut rp = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("front_pass"),
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: &self.targets.front_view,
-                        resolve_target: None,
-                        ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
-                    })],
-                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                        view: &self.targets.depth_view,
-                        depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: wgpu::StoreOp::Store }),
-                        stencil_ops: None,
-                    }),
-                    timestamp_writes: None,
-                    occlusion_query_set: None,
-                });
-                rp.set_pipeline(&self.rbc_front_pipe);
-                rp.set_bind_group(0, rbc_bg, &[]);
-                rp.draw(0..6, 0..sim.params.rbc_count);
-
-                rp.set_pipeline(&self.pls_front_pipe);
-                rp.set_bind_group(0, &self.plasma_bg, &[]);
-                rp.draw(0..6, 0..sim.params.plasma_count);
-            }
-        } else {
+        let rbc_bg = &self.rbc_bgs[sim.rbc_ping];
+        {
             let mut rp = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("parcel_pass"),
+                label: Some("absorb_pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &self.targets.parcel_view,
+                    view: &self.targets.absorb_view,
                     resolve_target: None,
                     ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
                 })],
@@ -353,11 +294,35 @@ impl SlideRenderer {
                 timestamp_writes: None,
                 occlusion_query_set: None,
             });
-            rp.set_pipeline(&self.parcel_pipe);
-            rp.set_bind_group(0, &self.parcel_bg, &[]);
-            rp.draw(0..6, 0..sim.params.parcel_count);
-        }
+            rp.set_pipeline(&self.rbc_absorb_pipe);
+            rp.set_bind_group(0, rbc_bg, &[]);
+            rp.draw(0..6, 0..sim.params.rbc_count);
 
+            rp.set_pipeline(&self.pls_absorb_pipe);
+            rp.set_bind_group(0, &self.plasma_bg, &[]);
+            rp.draw(0..6, 0..sim.params.plasma_count);
+        }
+        {
+            // ONLY RBCs write to tex_front + Depth32Float -> ZERO speck depth corruption!
+            let mut rp = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("front_pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &self.targets.front_view,
+                    resolve_target: None,
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &self.targets.depth_view,
+                    depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: wgpu::StoreOp::Store }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            rp.set_pipeline(&self.rbc_front_pipe);
+            rp.set_bind_group(0, rbc_bg, &[]);
+            rp.draw(0..6, 0..sim.params.rbc_count);
+        }
         {
             let mut rp = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("composite_pass"),
