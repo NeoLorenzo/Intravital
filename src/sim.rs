@@ -6,133 +6,142 @@ use wgpu::util::DeviceExt;
 
 pub struct Simulation {
     pub params: SimParams,
-    pub vert_ping: usize,
-    pub fluid_ping: usize,
-    pub seed: u64,
-
     params_buf: wgpu::Buffer,
-    cells_buf: wgpu::Buffer,
-    verts_bufs: [wgpu::Buffer; 2],
-    mols_buf: wgpu::Buffer,
 
+    // Scale 2: Cellular active window (240 x 240 um)
+    cells_buf: wgpu::Buffer,
+    verts_a: wgpu::Buffer,
+    verts_b: wgpu::Buffer,
+    pub vert_ping: usize,
+
+    plasma_buf: wgpu::Buffer,
     _v_counts_buf: wgpu::Buffer,
     _v_items_buf: wgpu::Buffer,
-    _p_counts_buf: wgpu::Buffer,
-    _p_items_buf: wgpu::Buffer,
-    _cell_counters_buf: wgpu::Buffer,
-    vert_impulse_buf: wgpu::Buffer,
+    _roul_counts_buf: wgpu::Buffer,
 
-    fluid_bufs: [wgpu::Buffer; 2],
-    _fluid_force_buf: wgpu::Buffer,
-    pressure_bufs: [wgpu::Buffer; 2],
+    fluid_a: wgpu::Buffer,
+    fluid_b: wgpu::Buffer,
+    pressure_a: wgpu::Buffer,
+    pressure_b: wgpu::Buffer,
+    fluid_ping: usize,
 
+    // Scale 3: 1:1 Nanoscale molecular box (400 x 400 x 25 nm)
+    nano_buf: wgpu::Buffer,
+    _n_counts_buf: wgpu::Buffer,
+    _n_items_buf: wgpu::Buffer,
+
+    // Telemetry
     stats_buf: wgpu::Buffer,
     stats_readback: wgpu::Buffer,
     cells_readback: wgpu::Buffer,
 
     // Compute pipelines
-    clear_grids_pipe: wgpu::ComputePipeline,
-    insert_verts_pipe: wgpu::ComputePipeline,
-    insert_mols_pipe: wgpu::ComputePipeline,
-    cell_geom_pipe: wgpu::ComputePipeline,
-    mol_step_pipe: wgpu::ComputePipeline,
-    mem_step_pipe: wgpu::ComputePipeline,
-    mem_pbd_pipe: wgpu::ComputePipeline,
-    fluid_advect_pipe: wgpu::ComputePipeline,
-    fluid_jacobi_pipe: wgpu::ComputePipeline,
-    fluid_project_pipe: wgpu::ComputePipeline,
-    stats_clear_pipe: wgpu::ComputePipeline,
-    stats_cells_pipe: wgpu::ComputePipeline,
-    stats_mols_pipe: wgpu::ComputePipeline,
+    pipe_clear_grid: wgpu::ComputePipeline,
+    pipe_insert_verts: wgpu::ComputePipeline,
+    pipe_cell_geom: wgpu::ComputePipeline,
+    pipe_membrane_step: wgpu::ComputePipeline,
+    pipe_membrane_pbd: wgpu::ComputePipeline,
+    pipe_plasma_step: wgpu::ComputePipeline,
+
+    pipe_fluid_advect: wgpu::ComputePipeline,
+    pipe_fluid_jacobi: wgpu::ComputePipeline,
+    pipe_fluid_project: wgpu::ComputePipeline,
+
+    pipe_clear_nano: wgpu::ComputePipeline,
+    pipe_insert_nano: wgpu::ComputePipeline,
+    pipe_step_nano: wgpu::ComputePipeline,
+
+    pipe_stats_clear: wgpu::ComputePipeline,
+    pipe_stats_cells: wgpu::ComputePipeline,
+    pipe_stats_nano: wgpu::ComputePipeline,
 
     // Bind groups
-    grid_bgs: [wgpu::BindGroup; 2],
-    geom_bgs: [wgpu::BindGroup; 2],
-    mol_step_bgs: [[wgpu::BindGroup; 2]; 2], // [vert_ping][fluid_ping]
-    mem_step_bgs: [[wgpu::BindGroup; 2]; 2], // [vert_ping][fluid_ping]
-    mem_pbd_bgs: [wgpu::BindGroup; 2],
-    fluid_advect_bgs: [wgpu::BindGroup; 2],
-    fluid_jacobi_bgs: [[wgpu::BindGroup; 2]; 2],
-    fluid_project_bgs: [wgpu::BindGroup; 2],
-    stats_bg: wgpu::BindGroup,
+    bg_grid: [wgpu::BindGroup; 2],          // [vert_ping]
+    bg_cell_geom: [wgpu::BindGroup; 2],     // [vert_ping]
+    bg_membrane_step: [wgpu::BindGroup; 4], // [vert_ping * 2 + fluid_ping]
+    bg_membrane_pbd: [wgpu::BindGroup; 2],  // [vert_out]
+    bg_plasma_step: [wgpu::BindGroup; 4],   // [vert_ping * 2 + fluid_ping]
+    bg_fluid: [wgpu::BindGroup; 2],         // [0: A->B, 1: B->A]
+    bg_fluid_jacobi: [wgpu::BindGroup; 2],  // [0: fluid_in=B, p: A->B; 1: fluid_in=B, p: B->A] per fluid_out
+    bg_fluid_jacobi_alt: [wgpu::BindGroup; 2],
+    bg_fluid_proj: [wgpu::BindGroup; 2],    // [0: f=B->A, p=B; 1: f=A->B, p=B]
+    bg_nano: wgpu::BindGroup,
+    bg_stats: wgpu::BindGroup,
 
-    pub last_stats: SimStats,
+    pub seed: u64,
 }
 
 impl Simulation {
-    pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, rbc_count: u32, seed: u64) -> Self {
-        let mut params = SimParams::default();
-        params.rbc_count = rbc_count.clamp(24, MAX_CELLS);
-
-        let (init_cells, init_verts, init_mols, init_fluid, actual_mols) =
-            Self::build_initial_blood_dish(params.rbc_count, params.swirl_speed, seed);
-        params.particle_count = actual_mols;
-
+    pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, seed: u64) -> Self {
+        let params = SimParams::default();
         let params_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("sim_params"),
             contents: bytemuck::bytes_of(&params),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
+
+        let (cells_init, verts_init, plasma_init, nano_init) = Self::generate_initial_state(seed, &params);
+
         let cells_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("cells_buf"),
-            contents: bytemuck::cast_slice(&init_cells),
+            label: Some("rbc_cells"),
+            contents: bytemuck::cast_slice(&cells_init),
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
         });
         let verts_a = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("verts_a"),
-            contents: bytemuck::cast_slice(&init_verts),
+            contents: bytemuck::cast_slice(&verts_init),
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
         });
         let verts_b = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("verts_b"),
-            contents: bytemuck::cast_slice(&init_verts),
+            contents: bytemuck::cast_slice(&verts_init),
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
         });
-        let mols_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("mols_buf"),
-            contents: bytemuck::cast_slice(&init_mols),
+        let plasma_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("plasma_parts"),
+            contents: bytemuck::cast_slice(&plasma_init),
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        });
+        let nano_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("nano_mols"),
+            contents: bytemuck::cast_slice(&nano_init),
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
         });
 
-        let rw = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST;
-        let mk_zero = |label: &str, size: u64, usage: wgpu::BufferUsages| {
+        let zero_buf = |label: &str, size: u64, extra: wgpu::BufferUsages| {
             device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some(label),
                 size,
-                usage,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | extra,
                 mapped_at_creation: false,
             })
         };
 
-        let v_counts_buf = mk_zero("v_counts", (VGRID_CELLS * 4) as u64, rw);
-        let v_items_buf = mk_zero("v_items", (VGRID_CELLS * VBUCKET_CAP * 4) as u64, rw);
-        let p_counts_buf = mk_zero("p_counts", (PGRID_CELLS * 4) as u64, rw);
-        let p_items_buf = mk_zero("p_items", (PGRID_CELLS * PBUCKET_CAP * 4) as u64, rw);
-        let cell_counters_buf = mk_zero("cell_counters", (MAX_CELLS * CELL_COUNTERS_STRIDE * 4) as u64, rw);
-        let vert_impulse_buf = mk_zero("vert_impulse", (TOTAL_VERTS * 2 * 4) as u64, rw);
+        let v_counts_buf = zero_buf("v_counts", (VGRID_CELLS as u64) * 4, wgpu::BufferUsages::empty());
+        let v_items_buf = zero_buf("v_items", (VGRID_CELLS as u64) * (VBUCKET_CAP as u64) * 4, wgpu::BufferUsages::empty());
+        let roul_counts_buf = zero_buf("roul_counts", (MAX_CELLS as u64) * 4, wgpu::BufferUsages::empty());
 
-        let fluid_a = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("fluid_a"),
-            contents: bytemuck::cast_slice(&init_fluid),
-            usage: rw,
-        });
-        let fluid_b = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("fluid_b"),
-            contents: bytemuck::cast_slice(&init_fluid),
-            usage: rw,
-        });
-        let fluid_force_buf = mk_zero("fluid_force", (FLUID_CELLS * 2 * 4) as u64, rw);
-        let pressure_a = mk_zero("pressure_a", (FLUID_CELLS * 4) as u64, rw);
-        let pressure_b = mk_zero("pressure_b", (FLUID_CELLS * 4) as u64, rw);
+        let fluid_a = zero_buf("fluid_a", (FLUID_CELLS as u64) * 16, wgpu::BufferUsages::empty());
+        let fluid_b = zero_buf("fluid_b", (FLUID_CELLS as u64) * 16, wgpu::BufferUsages::empty());
+        let pressure_a = zero_buf("pressure_a", (FLUID_CELLS as u64) * 4, wgpu::BufferUsages::empty());
+        let pressure_b = zero_buf("pressure_b", (FLUID_CELLS as u64) * 4, wgpu::BufferUsages::empty());
 
-        let stats_size = std::mem::size_of::<StatsGpu>() as u64;
-        let stats_buf = mk_zero("stats_buf", stats_size, rw | wgpu::BufferUsages::COPY_SRC);
-        let stats_readback = mk_zero("stats_rb", stats_size, wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ);
-        let cells_readback = mk_zero(
-            "cells_rb",
-            (MAX_CELLS as usize * std::mem::size_of::<RbcCell>()) as u64,
-            wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-        );
+        let n_counts_buf = zero_buf("n_counts", (NGRID_CELLS as u64) * 4, wgpu::BufferUsages::empty());
+        let n_items_buf = zero_buf("n_items", (NGRID_CELLS as u64) * (NBUCKET_CAP as u64) * 4, wgpu::BufferUsages::empty());
+
+        let stats_buf = zero_buf("stats_gpu", std::mem::size_of::<StatsGpu>() as u64, wgpu::BufferUsages::COPY_SRC);
+        let stats_readback = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("stats_readback"),
+            size: std::mem::size_of::<StatsGpu>() as u64,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let cells_readback = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("cells_readback"),
+            size: (MAX_CELLS as u64) * std::mem::size_of::<RbcCell>() as u64,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
 
         let common = include_str!("shaders/common.wgsl");
         let load = |label: &str, body: &str| {
@@ -142,43 +151,76 @@ impl Simulation {
             })
         };
 
-        let grid_sh = load("grid", include_str!("shaders/grid.wgsl"));
-        let geom_sh = load("cell_geom", include_str!("shaders/cell_geom.wgsl"));
-        let mol_sh = load("molecule_step", include_str!("shaders/molecule_step.wgsl"));
-        let mem_sh = load("membrane_step", include_str!("shaders/membrane_step.wgsl"));
-        let pbd_sh = load("membrane_pbd", include_str!("shaders/membrane_pbd.wgsl"));
-        let fluid_sh = load("fluid_step", include_str!("shaders/fluid_step.wgsl"));
-        let stats_sh = load("stats", include_str!("shaders/stats.wgsl"));
+        let sh_grid = load("grid", include_str!("shaders/grid.wgsl"));
+        let sh_fluid = load("fluid_step", include_str!("shaders/fluid_step.wgsl"));
+        let sh_geom = load("cell_geom", include_str!("shaders/cell_geom.wgsl"));
+        let sh_mem = load("membrane_step", include_str!("shaders/membrane_step.wgsl"));
+        let sh_pbd = load("membrane_pbd", include_str!("shaders/membrane_pbd.wgsl"));
+        let sh_pls = load("plasma_step", include_str!("shaders/plasma_step.wgsl"));
+        let sh_nano = load("nano_step", include_str!("shaders/nano_step.wgsl"));
+        let sh_stats = load("stats", include_str!("shaders/stats.wgsl"));
 
-        let u_ent = |b: u32| wgpu::BindGroupLayoutEntry {
+        let u_e = |b: u32| wgpu::BindGroupLayoutEntry {
             binding: b,
             visibility: wgpu::ShaderStages::COMPUTE,
-            ty: wgpu::BindingType::Buffer {
-                ty: wgpu::BufferBindingType::Uniform,
-                has_dynamic_offset: false,
-                min_binding_size: None,
-            },
+            ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
             count: None,
         };
-        let s_ent = |b: u32, read_only: bool| wgpu::BindGroupLayoutEntry {
+        let ro_e = |b: u32| wgpu::BindGroupLayoutEntry {
             binding: b,
             visibility: wgpu::ShaderStages::COMPUTE,
-            ty: wgpu::BindingType::Buffer {
-                ty: wgpu::BufferBindingType::Storage { read_only },
-                has_dynamic_offset: false,
-                min_binding_size: None,
-            },
+            ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: true }, has_dynamic_offset: false, min_binding_size: None },
             count: None,
         };
+        let rw_e = |b: u32| wgpu::BindGroupLayoutEntry {
+            binding: b,
+            visibility: wgpu::ShaderStages::COMPUTE,
+            ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: false }, has_dynamic_offset: false, min_binding_size: None },
+            count: None,
+        };
+
+        let bgl_grid = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("bgl_grid"),
+            entries: &[u_e(0), ro_e(1), ro_e(2), rw_e(3), rw_e(4), rw_e(5)],
+        });
+        let bgl_fluid = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("bgl_fluid"),
+            entries: &[u_e(0), ro_e(1), rw_e(2), ro_e(3), rw_e(4)],
+        });
+        let bgl_geom = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("bgl_geom"),
+            entries: &[u_e(0), rw_e(1), rw_e(2), ro_e(3)],
+        });
+        let bgl_mem = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("bgl_mem"),
+            entries: &[u_e(0), ro_e(1), ro_e(2), rw_e(3), ro_e(4), ro_e(5), ro_e(6)],
+        });
+        let bgl_pbd = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("bgl_pbd"),
+            entries: &[u_e(0), ro_e(1), rw_e(2)],
+        });
+        let bgl_pls = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("bgl_pls"),
+            entries: &[u_e(0), rw_e(1), ro_e(2), ro_e(3), ro_e(4), ro_e(5)],
+        });
+        let bgl_nano = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("bgl_nano"),
+            entries: &[u_e(0), rw_e(1), rw_e(2), rw_e(3)],
+        });
+        let bgl_stats = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("bgl_stats"),
+            entries: &[u_e(0), ro_e(1), ro_e(2), rw_e(3)],
+        });
+
         let mk_pipe = |label: &str, bgl: &wgpu::BindGroupLayout, module: &wgpu::ShaderModule, entry: &str| {
-            let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some(label),
                 bind_group_layouts: &[bgl],
                 push_constant_ranges: &[],
             });
             device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
                 label: Some(label),
-                layout: Some(&pl),
+                layout: Some(&layout),
                 module,
                 entry_point: Some(entry),
                 compilation_options: Default::default(),
@@ -186,664 +228,645 @@ impl Simulation {
             })
         };
 
-        let bgl_grid = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("bgl_grid"),
-            entries: &[
-                u_ent(0), s_ent(1, true), s_ent(2, true), s_ent(3, true),
-                s_ent(4, false), s_ent(5, false), s_ent(6, false), s_ent(7, false), s_ent(8, false),
-            ],
-        });
-        let clear_grids_pipe = mk_pipe("clear_grids", &bgl_grid, &grid_sh, "clear_grids");
-        let insert_verts_pipe = mk_pipe("insert_verts", &bgl_grid, &grid_sh, "insert_verts");
-        let insert_mols_pipe = mk_pipe("insert_mols", &bgl_grid, &grid_sh, "insert_mols");
+        let pipe_clear_grid = mk_pipe("clear_grid", &bgl_grid, &sh_grid, "clear_grid");
+        let pipe_insert_verts = mk_pipe("insert_verts", &bgl_grid, &sh_grid, "insert_verts");
+        let pipe_fluid_advect = mk_pipe("fluid_advect", &bgl_fluid, &sh_fluid, "fluid_advect");
+        let pipe_fluid_jacobi = mk_pipe("fluid_jacobi", &bgl_fluid, &sh_fluid, "fluid_jacobi");
+        let pipe_fluid_project = mk_pipe("fluid_project", &bgl_fluid, &sh_fluid, "fluid_project");
+        let pipe_cell_geom = mk_pipe("cell_geom", &bgl_geom, &sh_geom, "main");
+        let pipe_membrane_step = mk_pipe("membrane_step", &bgl_mem, &sh_mem, "main");
+        let pipe_membrane_pbd = mk_pipe("membrane_pbd", &bgl_pbd, &sh_pbd, "main");
+        let pipe_plasma_step = mk_pipe("plasma_step", &bgl_pls, &sh_pls, "main");
+        let pipe_clear_nano = mk_pipe("clear_nano", &bgl_nano, &sh_nano, "clear_nano");
+        let pipe_insert_nano = mk_pipe("insert_nano", &bgl_nano, &sh_nano, "insert_nano");
+        let pipe_step_nano = mk_pipe("step_nano", &bgl_nano, &sh_nano, "step_nano");
+        let pipe_stats_clear = mk_pipe("stats_clear", &bgl_stats, &sh_stats, "stats_clear");
+        let pipe_stats_cells = mk_pipe("stats_cells", &bgl_stats, &sh_stats, "stats_cells");
+        let pipe_stats_nano = mk_pipe("stats_nano", &bgl_stats, &sh_stats, "stats_nano");
 
-        let bgl_geom = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("bgl_geom"),
-            entries: &[u_ent(0), s_ent(1, false), s_ent(2, false), s_ent(3, true)],
-        });
-        let cell_geom_pipe = mk_pipe("cell_geom", &bgl_geom, &geom_sh, "main");
-
-        let bgl_mol = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("bgl_mol"),
-            entries: &[
-                u_ent(0), s_ent(1, true), s_ent(2, true), s_ent(3, false),
-                s_ent(4, true), s_ent(5, true), s_ent(6, true), s_ent(7, true),
-                s_ent(8, false), s_ent(9, true),
-            ],
-        });
-        let mol_step_pipe = mk_pipe("mol_step", &bgl_mol, &mol_sh, "main");
-
-        let bgl_mem = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("bgl_mem"),
-            entries: &[
-                u_ent(0), s_ent(1, true), s_ent(2, true), s_ent(3, false),
-                s_ent(4, true), s_ent(5, true), s_ent(6, false), s_ent(7, true), s_ent(8, false),
-            ],
-        });
-        let mem_step_pipe = mk_pipe("mem_step", &bgl_mem, &mem_sh, "main");
-
-        let bgl_pbd = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("bgl_pbd"),
-            entries: &[u_ent(0), s_ent(1, false), s_ent(2, false)],
-        });
-        let mem_pbd_pipe = mk_pipe("mem_pbd", &bgl_pbd, &pbd_sh, "main");
-
-        let bgl_fluid = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("bgl_fluid"),
-            entries: &[u_ent(0), s_ent(1, true), s_ent(2, false), s_ent(3, false), s_ent(4, true), s_ent(5, false)],
-        });
-        let fluid_advect_pipe = mk_pipe("fluid_advect", &bgl_fluid, &fluid_sh, "fluid_advect");
-        let fluid_jacobi_pipe = mk_pipe("fluid_jacobi", &bgl_fluid, &fluid_sh, "fluid_jacobi");
-        let fluid_project_pipe = mk_pipe("fluid_project", &bgl_fluid, &fluid_sh, "fluid_project");
-
-        let bgl_stats = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("bgl_stats"),
-            entries: &[u_ent(0), s_ent(1, true), s_ent(2, true), s_ent(3, false)],
-        });
-        let stats_clear_pipe = mk_pipe("stats_clear", &bgl_stats, &stats_sh, "stats_clear");
-        let stats_cells_pipe = mk_pipe("stats_cells", &bgl_stats, &stats_sh, "stats_cells");
-        let stats_mols_pipe = mk_pipe("stats_mols", &bgl_stats, &stats_sh, "stats_mols");
-
-        let verts_bufs = [verts_a, verts_b];
-        let fluid_bufs = [fluid_a, fluid_b];
-        let pressure_bufs = [pressure_a, pressure_b];
-
-        let mk_grid_bg = |vp: usize| {
+        let mk_grid_bg = |v: &wgpu::Buffer| {
             device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("bg_grid"),
                 layout: &bgl_grid,
                 entries: &[
                     wgpu::BindGroupEntry { binding: 0, resource: params_buf.as_entire_binding() },
                     wgpu::BindGroupEntry { binding: 1, resource: cells_buf.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 2, resource: verts_bufs[vp].as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 3, resource: mols_buf.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 4, resource: v_counts_buf.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 5, resource: v_items_buf.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 6, resource: p_counts_buf.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 7, resource: p_items_buf.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 8, resource: cell_counters_buf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 2, resource: v.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 3, resource: v_counts_buf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 4, resource: v_items_buf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 5, resource: roul_counts_buf.as_entire_binding() },
                 ],
             })
         };
-        let grid_bgs = [mk_grid_bg(0), mk_grid_bg(1)];
+        let bg_grid = [mk_grid_bg(&verts_a), mk_grid_bg(&verts_b)];
 
-        let mk_geom_bg = |vp: usize| {
+        let mk_geom_bg = |v: &wgpu::Buffer| {
             device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("bg_geom"),
                 layout: &bgl_geom,
                 entries: &[
                     wgpu::BindGroupEntry { binding: 0, resource: params_buf.as_entire_binding() },
                     wgpu::BindGroupEntry { binding: 1, resource: cells_buf.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 2, resource: verts_bufs[vp].as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 3, resource: cell_counters_buf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 2, resource: v.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 3, resource: roul_counts_buf.as_entire_binding() },
                 ],
             })
         };
-        let geom_bgs = [mk_geom_bg(0), mk_geom_bg(1)];
+        let bg_cell_geom = [mk_geom_bg(&verts_a), mk_geom_bg(&verts_b)];
 
-        let mk_mol_bg = |vp: usize, fp: usize| {
+        let mk_mem_bg = |vin: &wgpu::Buffer, vout: &wgpu::Buffer, fbuf: &wgpu::Buffer| {
             device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("bg_mol_step"),
-                layout: &bgl_mol,
-                entries: &[
-                    wgpu::BindGroupEntry { binding: 0, resource: params_buf.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 1, resource: cells_buf.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 2, resource: verts_bufs[vp].as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 3, resource: mols_buf.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 4, resource: v_counts_buf.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 5, resource: v_items_buf.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 6, resource: p_counts_buf.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 7, resource: p_items_buf.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 8, resource: vert_impulse_buf.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 9, resource: fluid_bufs[fp].as_entire_binding() },
-                ],
-            })
-        };
-        let mol_step_bgs = [[mk_mol_bg(0, 0), mk_mol_bg(0, 1)], [mk_mol_bg(1, 0), mk_mol_bg(1, 1)]];
-
-        let mk_mem_bg = |vp: usize, fp: usize| {
-            device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("bg_mem_step"),
+                label: Some("bg_mem"),
                 layout: &bgl_mem,
                 entries: &[
                     wgpu::BindGroupEntry { binding: 0, resource: params_buf.as_entire_binding() },
                     wgpu::BindGroupEntry { binding: 1, resource: cells_buf.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 2, resource: verts_bufs[vp].as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 3, resource: verts_bufs[1 - vp].as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 2, resource: vin.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 3, resource: vout.as_entire_binding() },
                     wgpu::BindGroupEntry { binding: 4, resource: v_counts_buf.as_entire_binding() },
                     wgpu::BindGroupEntry { binding: 5, resource: v_items_buf.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 6, resource: vert_impulse_buf.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 7, resource: fluid_bufs[fp].as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 8, resource: fluid_force_buf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 6, resource: fbuf.as_entire_binding() },
                 ],
             })
         };
-        let mem_step_bgs = [[mk_mem_bg(0, 0), mk_mem_bg(0, 1)], [mk_mem_bg(1, 0), mk_mem_bg(1, 1)]];
+        let bg_membrane_step = [
+            mk_mem_bg(&verts_a, &verts_b, &fluid_a),
+            mk_mem_bg(&verts_a, &verts_b, &fluid_b),
+            mk_mem_bg(&verts_b, &verts_a, &fluid_a),
+            mk_mem_bg(&verts_b, &verts_a, &fluid_b),
+        ];
 
-        let mk_pbd_bg = |vp: usize| {
+        let mk_pbd_bg = |v: &wgpu::Buffer| {
             device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("bg_pbd"),
                 layout: &bgl_pbd,
                 entries: &[
                     wgpu::BindGroupEntry { binding: 0, resource: params_buf.as_entire_binding() },
                     wgpu::BindGroupEntry { binding: 1, resource: cells_buf.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 2, resource: verts_bufs[vp].as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 2, resource: v.as_entire_binding() },
                 ],
             })
         };
-        let mem_pbd_bgs = [mk_pbd_bg(0), mk_pbd_bg(1)];
+        let bg_membrane_pbd = [mk_pbd_bg(&verts_a), mk_pbd_bg(&verts_b)];
 
-        let mk_fluid_bg = |fin: usize, fout: usize, pin: usize, pout: usize| {
+        let mk_pls_bg = |v: &wgpu::Buffer, fbuf: &wgpu::Buffer| {
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("bg_pls"),
+                layout: &bgl_pls,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: params_buf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 1, resource: plasma_buf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 2, resource: v.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 3, resource: v_counts_buf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 4, resource: v_items_buf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 5, resource: fbuf.as_entire_binding() },
+                ],
+            })
+        };
+        let bg_plasma_step = [
+            mk_pls_bg(&verts_a, &fluid_a),
+            mk_pls_bg(&verts_a, &fluid_b),
+            mk_pls_bg(&verts_b, &fluid_a),
+            mk_pls_bg(&verts_b, &fluid_b),
+        ];
+
+        let mk_fl_bg = |fi: &wgpu::Buffer, fo: &wgpu::Buffer, pi: &wgpu::Buffer, po: &wgpu::Buffer| {
             device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("bg_fluid"),
                 layout: &bgl_fluid,
                 entries: &[
                     wgpu::BindGroupEntry { binding: 0, resource: params_buf.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 1, resource: fluid_bufs[fin].as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 2, resource: fluid_bufs[fout].as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 3, resource: fluid_force_buf.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 4, resource: pressure_bufs[pin].as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 5, resource: pressure_bufs[pout].as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 1, resource: fi.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 2, resource: fo.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 3, resource: pi.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 4, resource: po.as_entire_binding() },
                 ],
             })
         };
-        let fluid_advect_bgs = [mk_fluid_bg(0, 1, 1, 0), mk_fluid_bg(1, 0, 1, 0)];
-        let fluid_jacobi_bgs = [
-            [mk_fluid_bg(0, 1, 0, 1), mk_fluid_bg(0, 1, 1, 0)],
-            [mk_fluid_bg(1, 0, 0, 1), mk_fluid_bg(1, 0, 1, 0)],
+        // Advect: fluid_ping=0 reads A -> writes B (pressure A->B); fluid_ping=1 reads B -> writes A (pressure A->B)
+        let bg_fluid = [
+            mk_fl_bg(&fluid_a, &fluid_b, &pressure_a, &pressure_b),
+            mk_fl_bg(&fluid_b, &fluid_a, &pressure_a, &pressure_b),
         ];
-        let fluid_project_bgs = [mk_fluid_bg(0, 1, 1, 0), mk_fluid_bg(1, 0, 1, 0)];
+        // Jacobi when advect wrote into fluid_b (reads fluid_b; fluid_out unused so bind fluid_a)
+        let bg_fluid_jacobi = [
+            mk_fl_bg(&fluid_b, &fluid_a, &pressure_b, &pressure_a),
+            mk_fl_bg(&fluid_b, &fluid_a, &pressure_a, &pressure_b),
+        ];
+        // Jacobi when advect wrote into fluid_a (reads fluid_a; fluid_out unused so bind fluid_b)
+        let bg_fluid_jacobi_alt = [
+            mk_fl_bg(&fluid_a, &fluid_b, &pressure_b, &pressure_a),
+            mk_fl_bg(&fluid_a, &fluid_b, &pressure_a, &pressure_b),
+        ];
+        // Project: reads advected fluid + pressure_a (after 7 jacobi swaps: start B -> A -> B -> A -> B -> A -> B -> A!) -> writes final fluid
+        let bg_fluid_proj = [
+            mk_fl_bg(&fluid_b, &fluid_a, &pressure_a, &pressure_b),
+            mk_fl_bg(&fluid_a, &fluid_b, &pressure_a, &pressure_b),
+        ];
 
-        let stats_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        let bg_nano = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("bg_nano"),
+            layout: &bgl_nano,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: params_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: nano_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 2, resource: n_counts_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 3, resource: n_items_buf.as_entire_binding() },
+            ],
+        });
+
+        let bg_stats = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("bg_stats"),
             layout: &bgl_stats,
             entries: &[
                 wgpu::BindGroupEntry { binding: 0, resource: params_buf.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 1, resource: cells_buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 2, resource: mols_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 2, resource: nano_buf.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 3, resource: stats_buf.as_entire_binding() },
             ],
         });
 
         let mut sim = Self {
             params,
-            vert_ping: 0,
-            fluid_ping: 0,
-            seed,
             params_buf,
             cells_buf,
-            verts_bufs,
-            mols_buf,
+            verts_a,
+            verts_b,
+            vert_ping: 0,
+            plasma_buf,
             _v_counts_buf: v_counts_buf,
             _v_items_buf: v_items_buf,
-            _p_counts_buf: p_counts_buf,
-            _p_items_buf: p_items_buf,
-            _cell_counters_buf: cell_counters_buf,
-            vert_impulse_buf,
-            fluid_bufs,
-            _fluid_force_buf: fluid_force_buf,
-            pressure_bufs,
+            _roul_counts_buf: roul_counts_buf,
+            fluid_a,
+            fluid_b,
+            pressure_a,
+            pressure_b,
+            fluid_ping: 0,
+            nano_buf,
+            _n_counts_buf: n_counts_buf,
+            _n_items_buf: n_items_buf,
             stats_buf,
             stats_readback,
             cells_readback,
-            clear_grids_pipe,
-            insert_verts_pipe,
-            insert_mols_pipe,
-            cell_geom_pipe,
-            mol_step_pipe,
-            mem_step_pipe,
-            mem_pbd_pipe,
-            fluid_advect_pipe,
-            fluid_jacobi_pipe,
-            fluid_project_pipe,
-            stats_clear_pipe,
-            stats_cells_pipe,
-            stats_mols_pipe,
-            grid_bgs,
-            geom_bgs,
-            mol_step_bgs,
-            mem_step_bgs,
-            mem_pbd_bgs,
-            fluid_advect_bgs,
-            fluid_jacobi_bgs,
-            fluid_project_bgs,
-            stats_bg,
-            last_stats: SimStats::default(),
+            pipe_clear_grid,
+            pipe_insert_verts,
+            pipe_cell_geom,
+            pipe_membrane_step,
+            pipe_membrane_pbd,
+            pipe_plasma_step,
+            pipe_fluid_advect,
+            pipe_fluid_jacobi,
+            pipe_fluid_project,
+            pipe_clear_nano,
+            pipe_insert_nano,
+            pipe_step_nano,
+            pipe_stats_clear,
+            pipe_stats_cells,
+            pipe_stats_nano,
+            bg_grid,
+            bg_cell_geom,
+            bg_membrane_step,
+            bg_membrane_pbd,
+            bg_plasma_step,
+            bg_fluid,
+            bg_fluid_jacobi,
+            bg_fluid_jacobi_alt,
+            bg_fluid_proj,
+            bg_nano,
+            bg_stats,
+            seed,
         };
-        sim.last_stats = sim.read_stats(device, queue, true);
+
+        // Run 4 gentle relaxation ticks so initial normals, areas & centroids are exact
+        sim.step_batch(device, queue, 4);
         sim
     }
 
-    pub fn cells_buffer(&self) -> &wgpu::Buffer { &self.cells_buf }
-    pub fn verts_buffers(&self) -> (&wgpu::Buffer, &wgpu::Buffer) { (&self.verts_bufs[0], &self.verts_bufs[1]) }
-    pub fn mols_buffer(&self) -> &wgpu::Buffer { &self.mols_buf }
-    pub fn fluid_buffers(&self) -> (&wgpu::Buffer, &wgpu::Buffer) { (&self.fluid_bufs[0], &self.fluid_bufs[1]) }
+    pub fn cells_buffer(&self) -> &wgpu::Buffer {
+        &self.cells_buf
+    }
 
-    fn build_initial_blood_dish(
-        rbc_count: u32,
-        swirl_speed: f32,
+    pub fn verts_buffers(&self) -> (&wgpu::Buffer, &wgpu::Buffer) {
+        (&self.verts_a, &self.verts_b)
+    }
+
+    pub fn plasma_buffer(&self) -> &wgpu::Buffer {
+        &self.plasma_buf
+    }
+
+    pub fn nano_buffer(&self) -> &wgpu::Buffer {
+        &self.nano_buf
+    }
+
+    fn generate_initial_state(
         seed: u64,
-    ) -> (Vec<RbcCell>, Vec<MembraneVert>, Vec<Molecule>, Vec<[f32; 4]>, u32) {
+        params: &SimParams,
+    ) -> (Vec<RbcCell>, Vec<MembraneVert>, Vec<PlasmaPart>, Vec<NanoMol>) {
         let mut rng = StdRng::seed_from_u64(seed);
-        let n_cells = rbc_count.clamp(24, MAX_CELLS);
+        let patch = params.patch_um;
+        let rbc_target = (params.rbc_count as usize).min(MAX_CELLS as usize);
 
-        let mut cells = vec![RbcCell::zeroed(); MAX_CELLS as usize];
-        let mut verts = vec![MembraneVert::zeroed(); TOTAL_VERTS as usize];
-        let mut mols = vec![Molecule::zeroed(); MAX_PARTICLES as usize];
-
-        for v in &mut verts {
-            v.cell_id = INVALID_ID;
-            v.adhesion_partner = INVALID_ID;
-        }
-        for m in &mut mols {
-            m.host_cell = INVALID_ID;
-            m.link_idx = INVALID_ID;
-        }
-
-        // Pre-seed circular Petri dish fluid swirl velocity so cells immediately glide smoothly!
-        let mut init_fluid = vec![[0.0f32; 4]; FLUID_CELLS as usize];
-        let cell_w = WORLD_SIZE / FLUID_RES as f32;
-        for gy in 0..FLUID_RES {
-            for gx in 0..FLUID_RES {
-                let wx = (gx as f32 + 0.5) * cell_w - DISH_CENTER[0];
-                let wy = (gy as f32 + 0.5) * cell_w - DISH_CENTER[1];
-                let r = (wx * wx + wy * wy).sqrt();
-                if r < DISH_RADIUS - 16.0 && r > 2.0 {
-                    let rf = (r / DISH_RADIUS).clamp(0.0, 1.0);
-                    let prof = (rf * std::f32::consts::PI).sin() * (0.45 + 0.55 * (rf / 0.32).min(1.0));
-                    let sp = swirl_speed * prof;
-                    init_fluid[(gy * FLUID_RES + gx) as usize] = [(-wy / r) * sp, (wx / r) * sp, 0.0, sp];
-                }
+        // 1. Seed true-scale 7.82 um RBCs via organic periodic Poisson-disc dart throwing (ZERO grid rows, ZERO overlaps!)
+        let mut sites: Vec<([f32; 2], f32)> = Vec::with_capacity(rbc_target);
+        for _ in 0..(rbc_target * 60) {
+            if sites.len() >= rbc_target {
+                break;
             }
-        }
-
-        let mut placed: Vec<[f32; 2]> = Vec::with_capacity(n_cells as usize);
-        let mut p_cursor = 0usize;
-
-        // Calculate exact crowded Hb molecules per cell so we pack every RBC shoulder-to-shoulder (~35% area fraction!)
-        let reserve_plasma = 9_600usize;
-        let budget_per_cell = ((MAX_PARTICLES as usize).saturating_sub(reserve_plasma)) / (n_cells as usize);
-        let n_spec = 12usize;
-        let n_atp = 14usize;
-        let n_hb = budget_per_cell.saturating_sub(n_spec + n_atp).clamp(80, 128);
-
-        for cid in 0..n_cells {
-            let mut cx = DISH_CENTER[0];
-            let mut cy = DISH_CENTER[1];
-            for _ in 0..80 {
-                let r = rng.gen::<f32>().sqrt() * (DISH_RADIUS - 44.0);
-                let a = rng.gen::<f32>() * std::f32::consts::TAU;
-                let tx = DISH_CENTER[0] + a.cos() * r;
-                let ty = DISH_CENTER[1] + a.sin() * r;
-                let ok = placed.iter().all(|q| {
-                    let dx = tx - q[0];
-                    let dy = ty - q[1];
-                    dx * dx + dy * dy > 29.0 * 29.0
-                });
-                if ok {
-                    cx = tx;
-                    cy = ty;
+            let cx = rng.gen_range(0.0..patch);
+            let cy = rng.gen_range(0.0..patch);
+            let rad_scale = rng.gen_range(0.93..1.07);
+            let r_new = RBC_RADIUS_UM * rad_scale;
+            let mut ok = true;
+            for &(other, os) in &sites {
+                let mut dx = cx - other[0];
+                let mut dy = cy - other[1];
+                if dx > patch * 0.5 { dx -= patch; } else if dx < -patch * 0.5 { dx += patch; }
+                if dy > patch * 0.5 { dy -= patch; } else if dy < -patch * 0.5 { dy += patch; }
+                let min_d = r_new + RBC_RADIUS_UM * os + 0.55;
+                if dx * dx + dy * dy < min_d * min_d {
+                    ok = false;
                     break;
                 }
             }
-            placed.push([cx, cy]);
-
-            // Initial tangential velocity matching local circular Petri dish current
-            let rx = cx - DISH_CENTER[0];
-            let ry = cy - DISH_CENTER[1];
-            let rr = (rx * rx + ry * ry).sqrt().max(2.0);
-            let rf = (rr / DISH_RADIUS).clamp(0.0, 1.0);
-            let sp = swirl_speed * (rf * std::f32::consts::PI).sin() * (0.45 + 0.55 * (rf / 0.32).min(1.0));
-            let vx0 = (-ry / rr) * sp;
-            let vy0 = (rx / rr) * sp;
-
-            let sc: f32 = rng.gen_range(0.92..1.08);
-            let eq_r = RBC_EQ_RADIUS * sc;
-            let rest_e = REST_EDGE_LEN * sc;
-            let base_area = std::f32::consts::PI * eq_r * eq_r * 0.945;
-            let rot0: f32 = rng.gen::<f32>() * std::f32::consts::TAU;
-
-            let base_v = (cid * MAX_VERTS) as usize;
-            for k in 0..MAX_VERTS {
-                let ang = (k as f32 / MAX_VERTS as f32) * std::f32::consts::TAU;
-                // Natural flexible biconcave discocyte contour (~94.5% of max circular area)
-                let rx_l = eq_r * 1.02 * ang.cos();
-                let ry_l = eq_r * 0.93 * ang.sin();
-                let ca = rot0.cos();
-                let sa = rot0.sin();
-                let wx = cx + rx_l * ca - ry_l * sa;
-                let wy = cy + rx_l * sa + ry_l * ca;
-                let nx = ang.cos() * ca - ang.sin() * sa;
-                let ny = ang.cos() * sa + ang.sin() * ca;
-                verts[base_v + k as usize] = MembraneVert {
-                    pos: [wx, wy],
-                    vel: [vx0, vy0],
-                    normal: [nx, ny],
-                    rest_len: rest_e,
-                    flicker_phase: rng.gen::<f32>() * std::f32::consts::TAU,
-                    adhesion_partner: INVALID_ID,
-                    cell_id: cid,
-                    local_idx: k,
-                    strain_flags: 0,
-                };
+            if ok {
+                sites.push(([cx, cy], rad_scale));
             }
+        }
+        let placed = sites.len();
 
-            cells[cid as usize] = RbcCell {
-                centroid: [cx, cy],
-                vel: [vx0, vy0],
-                area: base_area,
-                target_area: base_area,
-                perimeter: MAX_VERTS as f32 * rest_e,
+        let mut cells = vec![RbcCell::zeroed(); MAX_CELLS as usize];
+        let mut verts = vec![
+            MembraneVert {
+                pos: [0.0, 0.0],
+                vel: [0.0, 0.0],
+                normal: [1.0, 0.0],
+                rest_len: REST_EDGE_UM,
+                flicker_phase: 0.0,
+                adhesion_partner: INVALID_ID,
+                cell_id: INVALID_ID,
+                local_idx: 0,
+                _pad: 0,
+            };
+            TOTAL_VERTS as usize
+        ];
+
+        for cid in 0..placed {
+            let (center, rad_scale) = sites[cid];
+            let r_base = RBC_RADIUS_UM * rad_scale;
+            let orient = rng.gen_range(0.0..std::f32::consts::TAU);
+            let ca = orient.cos();
+            let sa = orient.sin();
+            // Exact 24-gon inscribed area matching perimeter 24 * REST_EDGE_UM * rad_scale so resting RBCs are smooth discs (no kidney buckling!)
+            let area0 = 0.5 * (MAX_VERTS as f32) * r_base * r_base * (std::f32::consts::TAU / MAX_VERTS as f32).sin();
+
+            cells[cid] = RbcCell {
+                centroid: center,
+                vel: [0.0, 0.0],
+                area: area0,
+                target_area: area0,
+                perimeter: MAX_VERTS as f32 * REST_EDGE_UM * rad_scale,
                 integrity: 1.0,
-                physio: [0.92, 0.90, 1.0, 0.0],
-                shape: [rot0.cos(), rot0.sin(), 0.22, 0.85],
+                physio: [params.dish_oxygen, params.atp_supply.clamp(0.2, 1.0), 1.0, 0.0],
+                shape: [ca, sa, 0.0, rad_scale],
                 traits: [
-                    rng.gen_range(0.82..1.20), // natural spectrin stiffness variation
-                    rng.gen_range(0.75..1.0),  // HbS penetrance if sickle_mutation slider > 0
-                    rng.gen_range(0.80..1.20), // sialic acid zeta charge
-                    rng.gen_range(0.0..0.45),  // cellular age (0..120 days)
+                    rng.gen_range(0.84..1.16), // spectrin stiffness
+                    rng.gen_range(0.78..1.00), // HbS gene expression
+                    rng.gen_range(0.85..1.15), // sialic zeta potential
+                    rng.gen_range(0.92..1.08), // MCHC (310..355 mg/mL natural variation!)
                 ],
                 alive: 1,
                 ring_n: MAX_VERTS,
                 rouleaux_links: 0,
-                rupture_timer: 0,
-                inv: [n_hb as u32, n_spec as u32, n_atp as u32, 0],
-                geom: [sc, base_area, 0.0, 1.0],
+                _pad0: 0,
+                geom: [area0, 0.0, 1.0, 1.0],
             };
 
-            // 1. Seed 12 Cortical Spectrin-Actin Junction Nodes evenly lining the inner lipid membrane!
-            for s in 0..n_spec {
-                if p_cursor >= MAX_PARTICLES as usize { break; }
-                let k_link = ((s * 3) as u32) % MAX_VERTS;
-                let mv = verts[base_v + k_link as usize];
-                mols[p_cursor] = Molecule {
-                    pos: [mv.pos[0] - mv.normal[0] * 1.65, mv.pos[1] - mv.normal[1] * 1.65],
-                    vel: [vx0, vy0],
-                    kind: KIND_SPECTRIN,
-                    host_cell: cid,
-                    link_idx: k_link,
-                    flags: 0,
-                    o2_bound: 0.0,
-                    energy: rng.gen_range(0.6..1.0),
-                    phase: rng.gen::<f32>() * std::f32::consts::TAU,
-                    radius: 0.56,
+            let base_v = cid * MAX_VERTS as usize;
+            for k in 0..MAX_VERTS as usize {
+                let th = (k as f32 / MAX_VERTS as f32) * std::f32::consts::TAU;
+                let lx = th.cos() * r_base;
+                let ly = th.sin() * r_base;
+                let rx = lx * ca - ly * sa;
+                let ry = lx * sa + ly * ca;
+                let px = (center[0] + rx).rem_euclid(patch);
+                let py = (center[1] + ry).rem_euclid(patch);
+                let nlen = (rx * rx + ry * ry).sqrt().max(1e-4);
+                verts[base_v + k] = MembraneVert {
+                    pos: [px, py],
+                    vel: [0.0, 0.0],
+                    normal: [rx / nlen, ry / nlen],
+                    rest_len: REST_EDGE_UM * rad_scale,
+                    flicker_phase: rng.gen_range(0.0..std::f32::consts::TAU),
+                    adhesion_partner: INVALID_ID,
+                    cell_id: cid as u32,
+                    local_idx: k as u32,
+                    _pad: 0,
                 };
-                p_cursor += 1;
-            }
-
-            // 2. Seed densely packed Hemoglobin Tetramers (~330 mg/mL wall-to-wall crowded chaos!)
-            let golden = 2.3999632_f32;
-            for h in 0..n_hb {
-                if p_cursor >= MAX_PARTICLES as usize { break; }
-                let frac = ((h as f32 + 0.5) / n_hb as f32).sqrt() * 0.88;
-                let a = h as f32 * golden + rot0;
-                let lx = eq_r * 0.96 * frac * a.cos();
-                let ly = eq_r * 0.88 * frac * a.sin();
-                let ca = rot0.cos();
-                let sa = rot0.sin();
-                mols[p_cursor] = Molecule {
-                    pos: [cx + lx * ca - ly * sa, cy + lx * sa + ly * ca],
-                    vel: [vx0 + rng.gen_range(-1.2..1.2), vy0 + rng.gen_range(-1.2..1.2)],
-                    kind: KIND_HB,
-                    host_cell: cid,
-                    link_idx: INVALID_ID,
-                    flags: 0,
-                    o2_bound: rng.gen_range(0.86..0.96),
-                    energy: 0.5,
-                    phase: rng.gen::<f32>() * std::f32::consts::TAU,
-                    radius: 0.72 * sc,
-                };
-                p_cursor += 1;
-            }
-
-            // 3. Seed 16 Glycolytic ATP / 2,3-BPG Packets darting through the crowded hemoglobin!
-            for _ in 0..n_atp {
-                if p_cursor >= MAX_PARTICLES as usize { break; }
-                let frac = rng.gen::<f32>().sqrt() * 0.72;
-                let a = rng.gen::<f32>() * std::f32::consts::TAU;
-                mols[p_cursor] = Molecule {
-                    pos: [cx + eq_r * 0.85 * frac * a.cos(), cy + eq_r * 0.85 * frac * a.sin()],
-                    vel: [vx0 + rng.gen_range(-2.0..2.0), vy0 + rng.gen_range(-2.0..2.0)],
-                    kind: KIND_ATP,
-                    host_cell: cid,
-                    link_idx: INVALID_ID,
-                    flags: 0,
-                    o2_bound: 0.0,
-                    energy: rng.gen_range(0.75..1.0),
-                    phase: rng.gen::<f32>() * std::f32::consts::TAU,
-                    radius: 0.38,
-                };
-                p_cursor += 1;
             }
         }
 
-        // 4. Fill remaining particle slots with real Petri dish Platelets (~240) + Swirling Plasma Macromolecules!
-        let mut plt_left = 240usize;
-        while p_cursor < MAX_PARTICLES as usize {
-            let r = rng.gen::<f32>().sqrt() * (DISH_RADIUS - 18.0);
-            let a = rng.gen::<f32>() * std::f32::consts::TAU;
-            let px = DISH_CENTER[0] + a.cos() * r;
-            let py = DISH_CENTER[1] + a.sin() * r;
-            let rf = (r / DISH_RADIUS).clamp(0.0, 1.0);
-            let sp = swirl_speed * (rf * std::f32::consts::PI).sin() * (0.45 + 0.55 * (rf / 0.32).min(1.0));
-            let vx = -a.sin() * sp;
-            let vy = a.cos() * sp;
-
-            let is_plt = plt_left > 0;
-            if is_plt { plt_left -= 1; }
-            mols[p_cursor] = Molecule {
+        // 2. Seed 4,096 live plasma platelets (~1.5 um, ~260 count) & chylomicrons OUTSIDE RBC bodies!
+        let mut plasma = Vec::with_capacity(MAX_PLASMA as usize);
+        let excl_r2 = (RBC_RADIUS_UM + 1.15) * (RBC_RADIUS_UM + 1.15);
+        for i in 0..MAX_PLASMA {
+            let is_platelet = i < 240;
+            let mut px = rng.gen_range(0.0..patch);
+            let mut py = rng.gen_range(0.0..patch);
+            if is_platelet {
+                for _attempt in 0..24 {
+                    let mut inside_any = false;
+                    for c in cells.iter().take(rbc_target) {
+                        let mut dx = px - c.centroid[0];
+                        let mut dy = py - c.centroid[1];
+                        if dx > patch * 0.5 { dx -= patch; } else if dx < -patch * 0.5 { dx += patch; }
+                        if dy > patch * 0.5 { dy -= patch; } else if dy < -patch * 0.5 { dy += patch; }
+                        if dx * dx + dy * dy < excl_r2 {
+                            inside_any = true;
+                            break;
+                        }
+                    }
+                    if !inside_any {
+                        break;
+                    }
+                    px = rng.gen_range(0.0..patch);
+                    py = rng.gen_range(0.0..patch);
+                }
+            }
+            plasma.push(PlasmaPart {
                 pos: [px, py],
-                vel: [vx, vy],
-                kind: if is_plt { KIND_PLATELET } else { KIND_PLASMA },
-                host_cell: INVALID_ID,
-                link_idx: INVALID_ID,
-                flags: 0,
-                o2_bound: 0.0,
-                energy: rng.gen::<f32>(),
-                phase: rng.gen::<f32>() * std::f32::consts::TAU,
-                radius: if is_plt { rng.gen_range(2.0..2.8) } else { rng.gen_range(0.38..0.62) },
-            };
-            p_cursor += 1;
+                vel: [rng.gen_range(-0.6..0.6), rng.gen_range(-0.6..0.6)],
+                radius: if is_platelet { rng.gen_range(0.62..0.90) } else { rng.gen_range(0.14..0.24) },
+                kind: if is_platelet { 1 } else { 0 },
+                phase: rng.gen_range(0.0..std::f32::consts::TAU),
+                alpha: if is_platelet { rng.gen_range(0.60..0.85) } else { rng.gen_range(0.22..0.48) },
+            });
         }
 
-        (cells, verts, mols, init_fluid, p_cursor as u32)
+        // 3. Seed Scale 3: EXACT 1:1 true-density 12,000 real 5.5 nm Hemoglobin tetramers + 1,600 ATP/2,3-BPG in 400x400x25 nm!
+        let box_nm = params.nano_box_nm;
+        let mut nano = Vec::with_capacity(NANO_TOTAL_MOLS as usize);
+        let grid_side = 110usize; // 110*110 = 12,100 sites -> exact uniform 330 mg/mL slab density
+        let step_nm = box_nm / grid_side as f32;
+        let mut hb_sites: Vec<[f32; 2]> = Vec::with_capacity(grid_side * grid_side);
+        for gy in 0..grid_side {
+            for gx in 0..grid_side {
+                let px = (gx as f32 + 0.5) * step_nm + rng.gen_range(-1.55..1.55);
+                let py = (gy as f32 + 0.5) * step_nm + rng.gen_range(-1.55..1.55);
+                hb_sites.push([px.rem_euclid(box_nm), py.rem_euclid(box_nm)]);
+            }
+        }
+        // Shuffle sites so deterministic z-layers are evenly distributed across the 25nm optical slab!
+        for i in (1..hb_sites.len()).rev() {
+            let j = rng.gen_range(0..=i);
+            hb_sites.swap(i, j);
+        }
+        for i in 0..NANO_HB_COUNT as usize {
+            nano.push(NanoMol {
+                pos: hb_sites[i],
+                vel: [rng.gen_range(-1.5..1.5), rng.gen_range(-1.5..1.5)],
+                kind: 0,
+                poly_flag: 0,
+                o2_bound: params.nano_o2,
+                angle: rng.gen_range(0.0..std::f32::consts::TAU),
+            });
+        }
+        for _ in 0..NANO_ATP_COUNT {
+            nano.push(NanoMol {
+                pos: [rng.gen_range(0.0..box_nm), rng.gen_range(0.0..box_nm)],
+                vel: [rng.gen_range(-4.0..4.0), rng.gen_range(-4.0..4.0)],
+                kind: 1,
+                poly_flag: 0,
+                o2_bound: 1.0,
+                angle: rng.gen_range(0.0..std::f32::consts::TAU),
+            });
+        }
+
+        (cells, verts, plasma, nano)
     }
 
-    pub fn reset(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, rbc_count: u32, seed: u64) {
+    pub fn reset(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, seed: u64) {
         self.seed = seed;
-        self.params.rbc_count = rbc_count.clamp(24, MAX_CELLS);
-        self.params.tick = 0;
         self.params.time = 0.0;
+        self.params.tick = 0;
         self.params.selected_cell = INVALID_ID;
         self.vert_ping = 0;
         self.fluid_ping = 0;
 
-        let (init_cells, init_verts, init_mols, init_fluid, actual_mols) =
-            Self::build_initial_blood_dish(self.params.rbc_count, self.params.swirl_speed, seed);
-        self.params.particle_count = actual_mols;
+        let (cells, verts, plasma, nano) = Self::generate_initial_state(seed, &self.params);
+        queue.write_buffer(&self.cells_buf, 0, bytemuck::cast_slice(&cells));
+        queue.write_buffer(&self.verts_a, 0, bytemuck::cast_slice(&verts));
+        queue.write_buffer(&self.verts_b, 0, bytemuck::cast_slice(&verts));
+        queue.write_buffer(&self.plasma_buf, 0, bytemuck::cast_slice(&plasma));
+        queue.write_buffer(&self.nano_buf, 0, bytemuck::cast_slice(&nano));
 
-        queue.write_buffer(&self.cells_buf, 0, bytemuck::cast_slice(&init_cells));
-        queue.write_buffer(&self.verts_bufs[0], 0, bytemuck::cast_slice(&init_verts));
-        queue.write_buffer(&self.verts_bufs[1], 0, bytemuck::cast_slice(&init_verts));
-        queue.write_buffer(&self.mols_buf, 0, bytemuck::cast_slice(&init_mols));
-        queue.write_buffer(&self.vert_impulse_buf, 0, &vec![0u8; (TOTAL_VERTS * 2 * 4) as usize]);
-        queue.write_buffer(&self.fluid_bufs[0], 0, bytemuck::cast_slice(&init_fluid));
-        queue.write_buffer(&self.fluid_bufs[1], 0, bytemuck::cast_slice(&init_fluid));
-        queue.write_buffer(&self.pressure_bufs[0], 0, &vec![0u8; (FLUID_CELLS * 4) as usize]);
-        queue.write_buffer(&self.pressure_bufs[1], 0, &vec![0u8; (FLUID_CELLS * 4) as usize]);
+        let zeros_f = vec![0u8; (FLUID_CELLS as usize) * 16];
+        let zeros_p = vec![0u8; (FLUID_CELLS as usize) * 4];
+        queue.write_buffer(&self.fluid_a, 0, &zeros_f);
+        queue.write_buffer(&self.fluid_b, 0, &zeros_f);
+        queue.write_buffer(&self.pressure_a, 0, &zeros_p);
+        queue.write_buffer(&self.pressure_b, 0, &zeros_p);
 
-        self.last_stats = self.read_stats(device, queue, true);
+        self.step_batch(device, queue, 4);
     }
 
     pub fn step_batch(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, steps: u32) {
+        let wg_vgrid = (VGRID_CELLS + 255) / 256;
+        let wg_verts = (self.params.rbc_count * MAX_VERTS + 255) / 256;
+        let wg_cells = (self.params.rbc_count + 63) / 64;
+        let wg_plasma = (self.params.plasma_count + 255) / 256;
+        let wg_fluid = (FLUID_RES + 15) / 16;
+        let wg_ngrid = (NGRID_CELLS + 255) / 256;
+        let wg_nano = (self.params.nano_count + 255) / 256;
+
         for _ in 0..steps {
-            self.params.tick += 1;
+            self.params.tick = self.params.tick.wrapping_add(1);
             self.params.time += self.params.dt;
             queue.write_buffer(&self.params_buf, 0, bytemuck::bytes_of(&self.params));
 
-            let mut enc = device.create_command_encoder(&Default::default());
-            let vp = self.vert_ping;
-            let fp = self.fluid_ping;
-            let fluid_adv = 1 - fp;
+            let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("sim_step"),
+            });
 
+            let vp = self.vert_ping;
+            let v_out = 1 - vp;
+            let fp = self.fluid_ping;
+
+            // 1. Optional 128x128 plasma fluid solver (damps to stillness when current_enabled == 0)
             {
                 let mut cp = enc.begin_compute_pass(&Default::default());
-                cp.set_bind_group(0, &self.grid_bgs[vp], &[]);
-                cp.set_pipeline(&self.clear_grids_pipe);
-                cp.dispatch_workgroups((PGRID_CELLS + 255) / 256, 1, 1);
+                cp.set_pipeline(&self.pipe_fluid_advect);
+                cp.set_bind_group(0, &self.bg_fluid[fp], &[]);
+                cp.dispatch_workgroups(wg_fluid, wg_fluid, 1);
 
-                cp.set_pipeline(&self.insert_verts_pipe);
-                cp.dispatch_workgroups((self.params.rbc_count * MAX_VERTS + 255) / 256, 1, 1);
+                // 7 Jacobi iterations (pressure_b -> a -> b -> a -> b -> a -> b -> a)
+                cp.set_pipeline(&self.pipe_fluid_jacobi);
+                let jac = if fp == 0 { &self.bg_fluid_jacobi } else { &self.bg_fluid_jacobi_alt };
+                for it in 0..7 {
+                    cp.set_bind_group(0, &jac[it & 1], &[]);
+                    cp.dispatch_workgroups(wg_fluid, wg_fluid, 1);
+                }
 
-                cp.set_pipeline(&self.insert_mols_pipe);
-                cp.dispatch_workgroups((self.params.particle_count + 255) / 256, 1, 1);
-
-                cp.set_pipeline(&self.cell_geom_pipe);
-                cp.set_bind_group(0, &self.geom_bgs[vp], &[]);
-                cp.dispatch_workgroups((self.params.rbc_count + 63) / 64, 1, 1);
-
-                cp.set_pipeline(&self.mol_step_pipe);
-                cp.set_bind_group(0, &self.mol_step_bgs[vp][fp], &[]);
-                cp.dispatch_workgroups((self.params.particle_count + 255) / 256, 1, 1);
-
-                cp.set_pipeline(&self.mem_step_pipe);
-                cp.set_bind_group(0, &self.mem_step_bgs[vp][fp], &[]);
-                cp.dispatch_workgroups((self.params.rbc_count * MAX_VERTS + 255) / 256, 1, 1);
+                // Project advected velocity with solved pressure_a back into fluid_ping buffer!
+                cp.set_pipeline(&self.pipe_fluid_project);
+                cp.set_bind_group(0, &self.bg_fluid_proj[fp], &[]);
+                cp.dispatch_workgroups(wg_fluid, wg_fluid, 1);
             }
 
-            let next_vp = 1 - vp;
-            self.vert_ping = next_vp;
-
+            // 2. Spatial hash for 24,576 membrane vertices & Rouleaux link counts
             {
                 let mut cp = enc.begin_compute_pass(&Default::default());
-                // 6-iteration PBD inextensible lipid bilayer + incompressible osmotic volume!
-                cp.set_pipeline(&self.mem_pbd_pipe);
-                cp.set_bind_group(0, &self.mem_pbd_bgs[next_vp], &[]);
-                cp.dispatch_workgroups((self.params.rbc_count + 63) / 64, 1, 1);
+                cp.set_pipeline(&self.pipe_clear_grid);
+                cp.set_bind_group(0, &self.bg_grid[vp], &[]);
+                cp.dispatch_workgroups(wg_vgrid, 1, 1);
 
-                // Incompressible 256x256 circular Petri dish fluid solver (7 Jacobi iterations)
-                let fwg = (FLUID_RES + 15) / 16;
-                cp.set_pipeline(&self.fluid_advect_pipe);
-                cp.set_bind_group(0, &self.fluid_advect_bgs[fp], &[]);
-                cp.dispatch_workgroups(fwg, fwg, 1);
+                cp.set_pipeline(&self.pipe_insert_verts);
+                cp.set_bind_group(0, &self.bg_grid[vp], &[]);
+                cp.dispatch_workgroups(wg_verts, 1, 1);
+            }
 
-                cp.set_pipeline(&self.fluid_jacobi_pipe);
-                for _ in 0..3 {
-                    cp.set_bind_group(0, &self.fluid_jacobi_bgs[fluid_adv][0], &[]);
-                    cp.dispatch_workgroups(fwg, fwg, 1);
-                    cp.set_bind_group(0, &self.fluid_jacobi_bgs[fluid_adv][1], &[]);
-                    cp.dispatch_workgroups(fwg, fwg, 1);
-                }
-                cp.set_bind_group(0, &self.fluid_jacobi_bgs[fluid_adv][0], &[]);
-                cp.dispatch_workgroups(fwg, fwg, 1);
+            // 3. Per-RBC geometry, Van 't Hoff osmosis, Hill O2, HbS & hemolysis
+            {
+                let mut cp = enc.begin_compute_pass(&Default::default());
+                cp.set_pipeline(&self.pipe_cell_geom);
+                cp.set_bind_group(0, &self.bg_cell_geom[vp], &[]);
+                cp.dispatch_workgroups(wg_cells, 1, 1);
+            }
 
-                cp.set_pipeline(&self.fluid_project_pipe);
-                cp.set_bind_group(0, &self.fluid_project_bgs[fluid_adv], &[]);
-                cp.dispatch_workgroups(fwg, fwg, 1);
+            // 4. Lipid-spectrin membrane forces + 6-iteration periodic PBD inextensibility
+            {
+                let mut cp = enc.begin_compute_pass(&Default::default());
+                cp.set_pipeline(&self.pipe_membrane_step);
+                cp.set_bind_group(0, &self.bg_membrane_step[vp * 2 + fp], &[]);
+                cp.dispatch_workgroups(wg_verts, 1, 1);
+
+                cp.set_pipeline(&self.pipe_membrane_pbd);
+                cp.set_bind_group(0, &self.bg_membrane_pbd[v_out], &[]);
+                cp.dispatch_workgroups(wg_cells, 1, 1);
+            }
+
+            // 5. Plasma platelets & chylomicrons bouncing off flexing RBC membranes
+            {
+                let mut cp = enc.begin_compute_pass(&Default::default());
+                cp.set_pipeline(&self.pipe_plasma_step);
+                cp.set_bind_group(0, &self.bg_plasma_step[v_out * 2 + fp], &[]);
+                cp.dispatch_workgroups(wg_plasma, 1, 1);
+            }
+
+            // 6. Scale 3: 1:1 330 mg/mL Nanoscale 12,000 Hb tetramers + 1,600 ATP box!
+            {
+                let mut cp = enc.begin_compute_pass(&Default::default());
+                cp.set_pipeline(&self.pipe_clear_nano);
+                cp.set_bind_group(0, &self.bg_nano, &[]);
+                cp.dispatch_workgroups(wg_ngrid, 1, 1);
+
+                cp.set_pipeline(&self.pipe_insert_nano);
+                cp.set_bind_group(0, &self.bg_nano, &[]);
+                cp.dispatch_workgroups(wg_nano, 1, 1);
+
+                cp.set_pipeline(&self.pipe_step_nano);
+                cp.set_bind_group(0, &self.bg_nano, &[]);
+                cp.dispatch_workgroups(wg_nano, 1, 1);
             }
 
             queue.submit(Some(enc.finish()));
+            self.vert_ping = v_out;
         }
     }
 
-    pub fn read_stats(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, blocking: bool) -> SimStats {
+    pub fn read_stats(&self, device: &wgpu::Device, queue: &wgpu::Queue) -> SimStats {
         let mut enc = device.create_command_encoder(&Default::default());
         {
             let mut cp = enc.begin_compute_pass(&Default::default());
-            cp.set_bind_group(0, &self.stats_bg, &[]);
-            cp.set_pipeline(&self.stats_clear_pipe);
+            cp.set_pipeline(&self.pipe_stats_clear);
+            cp.set_bind_group(0, &self.bg_stats, &[]);
             cp.dispatch_workgroups(1, 1, 1);
-            cp.set_pipeline(&self.stats_cells_pipe);
+
+            cp.set_pipeline(&self.pipe_stats_cells);
+            cp.set_bind_group(0, &self.bg_stats, &[]);
             cp.dispatch_workgroups((self.params.rbc_count + 63) / 64, 1, 1);
-            cp.set_pipeline(&self.stats_mols_pipe);
-            cp.dispatch_workgroups((self.params.particle_count + 255) / 256, 1, 1);
+
+            cp.set_pipeline(&self.pipe_stats_nano);
+            cp.set_bind_group(0, &self.bg_stats, &[]);
+            cp.dispatch_workgroups((self.params.nano_count + 255) / 256, 1, 1);
         }
-        enc.copy_buffer_to_buffer(&self.stats_buf, 0, &self.stats_readback, 0, std::mem::size_of::<StatsGpu>() as u64);
+        enc.copy_buffer_to_buffer(
+            &self.stats_buf,
+            0,
+            &self.stats_readback,
+            0,
+            std::mem::size_of::<StatsGpu>() as u64,
+        );
         queue.submit(Some(enc.finish()));
 
-        if blocking {
-            let slice = self.stats_readback.slice(..);
-            let (tx, rx) = std::sync::mpsc::channel();
-            slice.map_async(wgpu::MapMode::Read, move |r| { let _ = tx.send(r); });
-            device.poll(wgpu::Maintain::Wait);
-            if rx.recv().ok().and_then(|r| r.ok()).is_some() {
-                let data = slice.get_mapped_range();
-                let gpu: StatsGpu = *bytemuck::from_bytes(&data);
-                drop(data);
-                self.stats_readback.unmap();
-                self.last_stats = SimStats::from(gpu);
-            }
+        let slice = self.stats_readback.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |r| {
+            let _ = tx.send(r);
+        });
+        device.poll(wgpu::Maintain::Wait);
+        if rx.recv().ok().and_then(|r| r.ok()).is_some() {
+            let data = slice.get_mapped_range();
+            let raw: StatsGpu = *bytemuck::from_bytes(&data);
+            drop(data);
+            self.stats_readback.unmap();
+            SimStats::from(raw)
+        } else {
+            SimStats::default()
         }
-        self.last_stats
     }
 
     pub fn read_all_cells(&self, device: &wgpu::Device, queue: &wgpu::Queue) -> Vec<RbcCell> {
-        let size = (MAX_CELLS as usize * std::mem::size_of::<RbcCell>()) as u64;
+        let byte_size = (MAX_CELLS as u64) * std::mem::size_of::<RbcCell>() as u64;
         let mut enc = device.create_command_encoder(&Default::default());
-        enc.copy_buffer_to_buffer(&self.cells_buf, 0, &self.cells_readback, 0, size);
+        enc.copy_buffer_to_buffer(&self.cells_buf, 0, &self.cells_readback, 0, byte_size);
         queue.submit(Some(enc.finish()));
 
         let slice = self.cells_readback.slice(..);
         let (tx, rx) = std::sync::mpsc::channel();
-        slice.map_async(wgpu::MapMode::Read, move |r| { let _ = tx.send(r); });
+        slice.map_async(wgpu::MapMode::Read, move |r| {
+            let _ = tx.send(r);
+        });
         device.poll(wgpu::Maintain::Wait);
-        let mut out = vec![RbcCell::zeroed(); MAX_CELLS as usize];
+        let mut out = Vec::new();
         if rx.recv().ok().and_then(|r| r.ok()).is_some() {
             let data = slice.get_mapped_range();
-            let s: &[RbcCell] = bytemuck::cast_slice(&data);
-            out.copy_from_slice(s);
+            let slice_cells: &[RbcCell] = bytemuck::cast_slice(&data);
+            out.extend_from_slice(slice_cells);
             drop(data);
             self.cells_readback.unmap();
         }
         out
     }
 
-    pub fn pick_cell_at(&self, device: &wgpu::Device, queue: &wgpu::Queue, wx: f32, wy: f32) -> Option<(u32, RbcCell)> {
+    /// Find the closest intact RBC to `world_um` (using periodic 240 um patch mapping) and return its exact world centroid + cell ID!
+    pub fn find_nearest_intact_rbc(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        world_um: [f64; 2],
+        max_dist_um: f64,
+    ) -> Option<([f64; 2], u32, RbcCell)> {
         let cells = self.read_all_cells(device, queue);
-        let mut best: Option<(u32, RbcCell, f32)> = None;
-        for (i, c) in cells.iter().enumerate() {
-            if c.alive != 1 { continue; }
-            let dx = c.centroid[0] - wx;
-            let dy = c.centroid[1] - wy;
-            let d2 = dx * dx + dy * dy;
-            let r = (c.area / std::f32::consts::PI).sqrt().max(11.0) * 1.25;
-            if d2 <= r * r && best.map_or(true, |b| d2 < b.2) {
-                best = Some((i as u32, *c, d2));
+        let patch = CELL_PATCH_UM as f64;
+        let local_x = world_um[0].rem_euclid(patch);
+        let local_y = world_um[1].rem_euclid(patch);
+
+        let mut best: Option<(f64, [f64; 2], u32, RbcCell)> = None;
+        for (i, c) in cells.iter().enumerate().take(self.params.rbc_count as usize) {
+            if c.alive != 1 {
+                continue;
             }
-        }
-        best.map(|(id, c, _)| (id, c))
-    }
-
-    pub fn find_featured_rbc_cluster(&self, device: &wgpu::Device, queue: &wgpu::Queue) -> [f32; 2] {
-        let cells = self.read_all_cells(device, queue);
-        let mut best_score = -1.0f32;
-        let mut best_pos = DISH_CENTER;
-        for c in cells.iter().take(self.params.rbc_count as usize) {
-            if c.alive != 1 { continue; }
-            let dx = c.centroid[0] - DISH_CENTER[0];
-            let dy = c.centroid[1] - DISH_CENTER[1];
-            let dc = (dx * dx + dy * dy).sqrt();
-            if dc > DISH_RADIUS - 180.0 || dc < 120.0 { continue; }
-
-            let mut local_n = 0.0f32;
-            let mut sx = 0.0f32;
-            let mut sy = 0.0f32;
-            for o in cells.iter().take(self.params.rbc_count as usize) {
-                if o.alive != 1 { continue; }
-                let ddx = o.centroid[0] - c.centroid[0];
-                let ddy = o.centroid[1] - c.centroid[1];
-                if ddx * ddx + ddy * ddy < 95.0 * 95.0 {
-                    local_n += 1.0 + (o.rouleaux_links as f32) * 0.25;
-                    sx += o.centroid[0];
-                    sy += o.centroid[1];
+            let mut dx = c.centroid[0] as f64 - local_x;
+            let mut dy = c.centroid[1] as f64 - local_y;
+            if dx > patch * 0.5 { dx -= patch; } else if dx < -patch * 0.5 { dx += patch; }
+            if dy > patch * 0.5 { dy -= patch; } else if dy < -patch * 0.5 { dy += patch; }
+            let d2 = dx * dx + dy * dy;
+            if d2 <= max_dist_um * max_dist_um {
+                if best.map_or(true, |(bd2, _, _, _)| d2 < bd2) {
+                    best = Some((d2, [world_um[0] + dx, world_um[1] + dy], i as u32, *c));
                 }
             }
-            if local_n > best_score {
-                best_score = local_n;
-                best_pos = [c.centroid[0], c.centroid[1]];
-                let _ = (sx, sy);
-            }
         }
-        best_pos
+        best.map(|(_, pos, id, c)| (pos, id, c))
     }
 }

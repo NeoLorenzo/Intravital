@@ -2,7 +2,7 @@
 name = "primordial"
 version = "0.1.0"
 edition = "2021"
-description = "GPU-accelerated emergent cellular life simulation with mutable DNA, real thermodynamics, and microscope rendering"
+description = "GPU-accelerated true 3-scale biophysical simulation of human red blood cells (90 mm Petri dish to 7.82 um cells to 5.5 nm hemoglobin)"
 license = "MIT"
 repository = "https://github.com/NeoLorenzo/Primordial"
 
