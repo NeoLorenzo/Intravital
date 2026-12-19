@@ -4,10 +4,9 @@ mod sim;
 mod types;
 
 use app::build_camera_uniforms;
-use renderer::MultiscaleRenderer;
+use renderer::SlideRenderer;
 use sim::Simulation;
 use std::time::Instant;
-use types::*;
 
 fn run_headless(ticks: u32, capture_dir: Option<String>) {
     let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
@@ -40,7 +39,7 @@ fn run_headless(ticks: u32, capture_dir: Option<String>) {
     ))
     .expect("Failed to create GPU device");
 
-    let mut sim = Simulation::new(&device, &queue, 2026_0501);
+    let mut sim = Simulation::new(&device, &queue, 2026_0612);
 
     let t0 = Instant::now();
     sim.step_batch(&device, &queue, ticks);
@@ -49,83 +48,86 @@ fn run_headless(ticks: u32, capture_dir: Option<String>) {
     let stats = sim.read_stats(&device, &queue);
 
     println!(
-        "Ran {ticks} ticks in {:.3}s ({:.3} ms/tick | {:.0} ticks/sec)",
+        "Ran {ticks} ticks (10,000 3D RBCs + 8,192 platelets + 13,600 nano mols) in {:.3}s ({:.3} ms/tick | {:.0} ticks/sec)",
         elapsed,
         (elapsed * 1000.0) / ticks.max(1) as f64,
         ticks as f64 / elapsed.max(1e-6)
     );
     println!(
-        "Healthy Drop (currents=OFF): intact={} burst={} rouleaux={} sickled={} crenated={} O2={:.1}% stretch={:.1}% nano_O2={:.1}% nano_HbS={:.1}%",
+        "Live Wet-Mount Slide: intact={} burst={} rouleaux={} edge_on={} contacts/cell={:.2} avg_spd={:.1} um/s O2={:.1}%",
         stats.intact_rbcs,
         stats.hemolyzed_rbcs,
         stats.rouleaux_rbcs,
-        stats.sickled_rbcs,
-        stats.crenated_rbcs,
-        stats.mean_o2_pct,
-        stats.mean_stretch_pct,
-        stats.nano_o2_pct,
-        stats.nano_poly_pct
+        stats.edge_on_rbcs,
+        stats.mean_contacts,
+        stats.mean_speed_um_s,
+        stats.mean_o2_pct
     );
 
     if let Some(dir) = capture_dir {
         let w = 1440u32;
         let h = 900u32;
-        let mut renderer = MultiscaleRenderer::new(&device, &sim, wgpu::TextureFormat::Rgba8Unorm, w, h);
+        let mut renderer = SlideRenderer::new(&device, &sim, wgpu::TextureFormat::Rgba8Unorm, w, h);
 
-        // 1. Scale 1: Full 90 mm borosilicate Petri dish with ONE 10 mm blood drop right in center
-        let cam_macro = build_camera_uniforms(0.0, 0.0, 0.0086, w as f32, h as f32, &sim.params, &stats, 0, 0.0);
-        let p_macro = format!("{dir}/macro.png");
-        renderer.render_to_png(&device, &queue, &sim, &cam_macro, w, h, &p_macro).expect("render macro");
-        println!("Saved {p_macro}");
+        // 1. 40x Live Wet-Mount Field (~145 um FOV, Brightfield + DIC) — teeming 3D RBCs, Rouleaux stacks, dumbbells & platelets!
+        let cam_field = build_camera_uniforms(400.0, 250.0, 10.0, w as f32, h as f32, &sim.params, &stats, 0);
+        let p_field = format!("{dir}/slide_field.png");
+        renderer.render_to_png(&device, &queue, &sim, &cam_field, w, h, &p_field).expect("render field");
+        println!("Saved {p_field}");
 
-        // 2. Scale 2 (Core): ~80 um view inside the blood drop (true-scale 7.82 um flexing RBCs + platelets)
-        let cam_cells = build_camera_uniforms(0.0, 0.0, 18.0, w as f32, h as f32, &sim.params, &stats, 0, 0.0);
-        let p_cells = format!("{dir}/cells.png");
-        renderer.render_to_png(&device, &queue, &sim, &cam_cells, w, h, &p_cells).expect("render cells");
-        println!("Saved {p_cells}");
+        // 2. 100x Oil-Immersion Close-Up (~56 um FOV, Brightfield + DIC) — crystal-clear 3D biconcave optical thickness & Rouleaux coins!
+        let cam_close = build_camera_uniforms(400.0, 250.0, 26.0, w as f32, h as f32, &sim.params, &stats, 0);
+        let p_close = format!("{dir}/slide_closeup.png");
+        renderer.render_to_png(&device, &queue, &sim, &cam_close, w, h, &p_close).expect("render closeup");
+        println!("Saved {p_close}");
 
-        // 3. Scale 3 (Inside RBC): ~230 nm view centered directly on an intact RBC's real centroid!
+        // 3. 10x Full Glass Coverslip Slide (~860 um FOV) — ALL 10,000 unique interacting RBCs + coverslip bevel edges!
+        let cam_full = build_camera_uniforms(400.0, 250.0, 1.62, w as f32, h as f32, &sim.params, &stats, 0);
+        let p_full = format!("{dir}/slide_full.png");
+        renderer.render_to_png(&device, &queue, &sim, &cam_full, w, h, &p_full).expect("render full");
+        println!("Saved {p_full}");
+
+        // 4. Phase Contrast + Darkfield optics views of the exact same live field!
+        let cam_phase = build_camera_uniforms(400.0, 250.0, 12.0, w as f32, h as f32, &sim.params, &stats, 1);
+        let p_phase = format!("{dir}/slide_phase.png");
+        renderer.render_to_png(&device, &queue, &sim, &cam_phase, w, h, &p_phase).expect("render phase");
+        println!("Saved {p_phase}");
+
+        let cam_dark = build_camera_uniforms(400.0, 250.0, 12.0, w as f32, h as f32, &sim.params, &stats, 2);
+        let p_dark = format!("{dir}/slide_darkfield.png");
+        renderer.render_to_png(&device, &queue, &sim, &cam_dark, w, h, &p_dark).expect("render darkfield");
+        println!("Saved {p_dark}");
+
+        // 5. Zoom Straight Inside an Intact RBC (5.5 nm 1:1 330 mg/mL Hemoglobin Tetramers)
         let rbc_pos = sim
-            .find_nearest_intact_rbc(&device, &queue, [0.0, 0.0], 40.0)
+            .find_nearest_intact_rbc(&device, &queue, [400.0, 250.0], 80.0, true)
             .map(|(p, _, _)| p)
-            .unwrap_or([0.0, 0.0]);
-        let cam_nano = build_camera_uniforms(rbc_pos[0], rbc_pos[1], 6_200.0, w as f32, h as f32, &sim.params, &stats, 0, 0.0);
+            .unwrap_or([400.0, 250.0]);
+        let cam_nano = build_camera_uniforms(rbc_pos[0], rbc_pos[1], 6_200.0, w as f32, h as f32, &sim.params, &stats, 0);
         let p_nano = format!("{dir}/nano.png");
         renderer.render_to_png(&device, &queue, &sim, &cam_nano, w, h, &p_nano).expect("render nano");
-        println!("Saved {p_nano} (centered on intact RBC at [{:.2}, {:.2}] um)", rbc_pos[0], rbc_pos[1]);
-
-        // 4. Scale 2 (Drop Edge): ~550 um view straddling the curved 5,000 um blood drop meniscus -> plasma halo -> empty glass!
-        let edge_x = DROP_RADIUS_UM + 260.0;
-        let patch = CELL_PATCH_UM as f64;
-        sim.params.patch_origin_um = [((edge_x / patch).floor() * patch) as f32, 0.0];
-        sim.step_batch(&device, &queue, 12);
-        let stats_edge = sim.read_stats(&device, &queue);
-        let cam_edge = build_camera_uniforms(edge_x, 0.0, 2.6, w as f32, h as f32, &sim.params, &stats_edge, 0, 0.0);
-        let p_edge = format!("{dir}/edge.png");
-        renderer.render_to_png(&device, &queue, &sim, &cam_edge, w, h, &p_edge).expect("render edge");
-        println!("Saved {p_edge}");
+        println!("Saved {p_nano} (inside RBC at [{:.1}, {:.1}] um)", rbc_pos[0], rbc_pos[1]);
     }
 
-    // Biophysical Perturbation Verification Probes (Sickle Crisis & Hypotonic Hemolysis)
-    sim.params.patch_origin_um = [0.0, 0.0];
+    // Biophysical Perturbation Probes (Sickle Crisis & Hypotonic Hemolysis)
     sim.params.sickle_mutation = 1.0;
-    sim.params.dish_oxygen = 0.16;
-    sim.params.nano_o2 = 0.16;
+    sim.params.slide_oxygen = 0.14;
+    sim.params.nano_o2 = 0.14;
     sim.params.nano_sickle = 1.0;
-    sim.step_batch(&device, &queue, 300);
+    sim.step_batch(&device, &queue, 250);
     let s_sickle = sim.read_stats(&device, &queue);
     println!(
-        "Probe Sickle Crisis (HbS=1.0, O2=0.16): sickled_rbcs={} nano_HbS_poly={:.1}% O2={:.1}%",
+        "Probe Sickle Crisis (HbS=1.0, O2=0.14): sickled_rbcs={} nano_HbS_poly={:.1}% O2={:.1}%",
         s_sickle.sickled_rbcs, s_sickle.nano_poly_pct, s_sickle.mean_o2_pct
     );
 
-    sim.reset(&device, &queue, 2026_0502);
-    sim.params.tonicity = 0.56;
-    sim.step_batch(&device, &queue, 350);
+    sim.reset(&device, &queue, 2026_0613);
+    sim.params.tonicity = 0.50;
+    sim.step_batch(&device, &queue, 250);
     let s_hypo = sim.read_stats(&device, &queue);
     println!(
-        "Probe Hypotonic Burst (tonicity=0.56): intact={} hemolyzed={} stretch={:.1}%",
-        s_hypo.intact_rbcs, s_hypo.hemolyzed_rbcs, s_hypo.mean_stretch_pct
+        "Probe Hypotonic Burst (tonicity=0.50): intact={} hemolyzed={}",
+        s_hypo.intact_rbcs, s_hypo.hemolyzed_rbcs
     );
 }
 
@@ -140,7 +142,7 @@ fn main() {
     while i < args.len() {
         match args[i].as_str() {
             "--bench" => {
-                bench_ticks = args.get(i + 1).and_then(|s| s.parse().ok()).or(Some(600));
+                bench_ticks = args.get(i + 1).and_then(|s| s.parse().ok()).or(Some(500));
                 i += 2;
             }
             "--capture" => {
@@ -154,7 +156,7 @@ fn main() {
     if let Some(ticks) = bench_ticks {
         run_headless(ticks, capture_dir);
     } else if capture_dir.is_some() {
-        run_headless(600, capture_dir);
+        run_headless(500, capture_dir);
     } else {
         app::run_window();
     }

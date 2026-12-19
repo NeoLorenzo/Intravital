@@ -5,10 +5,10 @@ use wgpu::util::DeviceExt;
 struct RenderTargets {
     width: u32,
     height: u32,
-    _geom_tex: wgpu::Texture,
-    geom_view: wgpu::TextureView,
-    _color_tex: wgpu::Texture,
-    color_view: wgpu::TextureView,
+    _absorb_tex: wgpu::Texture,
+    absorb_view: wgpu::TextureView,
+    _optics_tex: wgpu::Texture,
+    optics_view: wgpu::TextureView,
     _nano_tex: wgpu::Texture,
     nano_view: wgpu::TextureView,
     _nano_depth_tex: wgpu::Texture,
@@ -16,14 +16,14 @@ struct RenderTargets {
     comp_bg: wgpu::BindGroup,
 }
 
-pub struct MultiscaleRenderer {
+pub struct SlideRenderer {
     cam_buf: wgpu::Buffer,
-    cell_pipe: wgpu::RenderPipeline,
+    rbc_pipe: wgpu::RenderPipeline,
     plasma_pipe: wgpu::RenderPipeline,
     nano_pipe: wgpu::RenderPipeline,
     comp_pipe: wgpu::RenderPipeline,
 
-    cell_bgs: [wgpu::BindGroup; 2], // indexed by sim.vert_ping
+    rbc_bgs: [wgpu::BindGroup; 2], // indexed by sim.rbc_ping
     plasma_bg: wgpu::BindGroup,
     nano_bg: wgpu::BindGroup,
 
@@ -32,7 +32,7 @@ pub struct MultiscaleRenderer {
     pub target_format: wgpu::TextureFormat,
 }
 
-impl MultiscaleRenderer {
+impl SlideRenderer {
     pub fn new(
         device: &wgpu::Device,
         sim: &Simulation,
@@ -41,26 +41,26 @@ impl MultiscaleRenderer {
         height: u32,
     ) -> Self {
         let init_cam = CameraUniforms {
-            dish_cam_um: [0.0, 0.0],
+            slide_cam_um: [SLIDE_W_UM * 0.5, SLIDE_H_UM * 0.5],
             viewport: [width.max(1) as f32, height.max(1) as f32],
-            cell_cam_local_um: [CELL_PATCH_UM * 0.5; 2],
             nano_cam_local_nm: [NANO_BOX_NM * 0.5; 2],
-            px_per_um: 0.0095,
-            dish_radius_um: DISH_RADIUS_UM as f32,
-            drop_radius_um: DROP_RADIUS_UM as f32,
-            plasma_rim_um: PLASMA_RIM_UM as f32,
-            cell_blend: 0.0,
+            slide_size_um: [SLIDE_W_UM, SLIDE_H_UM],
+            px_per_um: 10.5,
             nano_blend: 0.0,
             time: 0.0,
-            view_mode: 0,
-            dish_oxygen: 0.90,
+            optics_mode: 0,
+            slide_oxygen: 0.90,
             hemolysis_frac: 0.0,
             tonicity: 1.0,
-            selected_cell: INVALID_ID,
-            patch_um: CELL_PATCH_UM,
+            selected_rbc: INVALID_ID,
             nano_box_nm: NANO_BOX_NM,
-            sickle_frac: 0.0,
-            brush_active: 0.0,
+            brush_pos_x: 0.0,
+            brush_pos_y: 0.0,
+            brush_rad_um: 36.0,
+            brush_mode: 0,
+            _p0: 0,
+            _p1: 0,
+            _p2: 0,
         };
         let cam_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("camera_uniforms"),
@@ -75,7 +75,7 @@ impl MultiscaleRenderer {
                 source: wgpu::ShaderSource::Wgsl(format!("{common}\n{body}").into()),
             })
         };
-        let cell_sh = load("render_cytoplasm", include_str!("shaders/render_cytoplasm.wgsl"));
+        let rbc_sh = load("render_rbc3d", include_str!("shaders/render_rbc3d.wgsl"));
         let pls_sh = load("render_particles", include_str!("shaders/render_particles.wgsl"));
         let nano_sh = load("render_nano", include_str!("shaders/render_nano.wgsl"));
         let comp_sh = load("render_composite", include_str!("shaders/render_composite.wgsl"));
@@ -111,13 +111,9 @@ impl MultiscaleRenderer {
             count: None,
         };
 
-        let bgl_cell = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("bgl_cell"),
-            entries: &[
-                u_ent(0),
-                ro_buf(1, wgpu::ShaderStages::VERTEX_FRAGMENT),
-                ro_buf(2, wgpu::ShaderStages::VERTEX_FRAGMENT),
-            ],
+        let bgl_rbc = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("bgl_rbc"),
+            entries: &[u_ent(0), ro_buf(1, wgpu::ShaderStages::VERTEX_FRAGMENT)],
         });
         let bgl_pls = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("bgl_pls"),
@@ -157,16 +153,16 @@ impl MultiscaleRenderer {
             }),
         ];
 
-        let pl_cell = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("pl_cell"),
-            bind_group_layouts: &[&bgl_cell],
+        let pl_rbc = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("pl_rbc"),
+            bind_group_layouts: &[&bgl_rbc],
             push_constant_ranges: &[],
         });
-        let cell_pipe = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("cell_pipe"),
-            layout: Some(&pl_cell),
-            vertex: wgpu::VertexState { module: &cell_sh, entry_point: Some("vs_main"), buffers: &[], compilation_options: Default::default() },
-            fragment: Some(wgpu::FragmentState { module: &cell_sh, entry_point: Some("fs_main"), targets: &mrt, compilation_options: Default::default() }),
+        let rbc_pipe = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("rbc_pipe"),
+            layout: Some(&pl_rbc),
+            vertex: wgpu::VertexState { module: &rbc_sh, entry_point: Some("vs_main"), buffers: &[], compilation_options: Default::default() },
+            fragment: Some(wgpu::FragmentState { module: &rbc_sh, entry_point: Some("fs_main"), targets: &mrt, compilation_options: Default::default() }),
             primitive: wgpu::PrimitiveState::default(),
             depth_stencil: None,
             multisample: wgpu::MultisampleState::default(),
@@ -249,19 +245,19 @@ impl MultiscaleRenderer {
             cache: None,
         });
 
-        let (va, vb) = sim.verts_buffers();
-        let mk_cell_bg = |vbuf: &wgpu::Buffer| {
+        let (ra, rb) = sim.rbcs_buffers();
+        let mk_rbc_bg = |buf: &wgpu::Buffer| {
             device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("bg_cell"),
-                layout: &bgl_cell,
+                label: Some("bg_rbc"),
+                layout: &bgl_rbc,
                 entries: &[
                     wgpu::BindGroupEntry { binding: 0, resource: cam_buf.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 1, resource: sim.cells_buffer().as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 2, resource: vbuf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 1, resource: buf.as_entire_binding() },
                 ],
             })
         };
-        let cell_bgs = [mk_cell_bg(va), mk_cell_bg(vb)];
+        let rbc_bgs = [mk_rbc_bg(ra), mk_rbc_bg(rb)];
+
         let plasma_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("bg_pls"),
             layout: &bgl_pls,
@@ -283,11 +279,11 @@ impl MultiscaleRenderer {
 
         Self {
             cam_buf,
-            cell_pipe,
+            rbc_pipe,
             plasma_pipe,
             nano_pipe,
             comp_pipe,
-            cell_bgs,
+            rbc_bgs,
             plasma_bg,
             nano_bg,
             bgl_comp,
@@ -316,13 +312,13 @@ impl MultiscaleRenderer {
             })
         };
         let u_rt = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING;
-        let geom_tex = mk("tex_geom", wgpu::TextureFormat::Rgba16Float, u_rt);
-        let color_tex = mk("tex_color", wgpu::TextureFormat::Rgba16Float, u_rt);
+        let absorb_tex = mk("tex_absorb", wgpu::TextureFormat::Rgba16Float, u_rt);
+        let optics_tex = mk("tex_optics", wgpu::TextureFormat::Rgba16Float, u_rt);
         let nano_tex = mk("tex_nano", wgpu::TextureFormat::Rgba8Unorm, u_rt);
         let nano_depth_tex = mk("tex_nano_depth", wgpu::TextureFormat::Depth32Float, wgpu::TextureUsages::RENDER_ATTACHMENT);
 
-        let geom_view = geom_tex.create_view(&Default::default());
-        let color_view = color_tex.create_view(&Default::default());
+        let absorb_view = absorb_tex.create_view(&Default::default());
+        let optics_view = optics_tex.create_view(&Default::default());
         let nano_view = nano_tex.create_view(&Default::default());
         let nano_depth_view = nano_depth_tex.create_view(&Default::default());
 
@@ -331,8 +327,8 @@ impl MultiscaleRenderer {
             layout: bgl_comp,
             entries: &[
                 wgpu::BindGroupEntry { binding: 0, resource: cam_buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&geom_view) },
-                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&color_view) },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&absorb_view) },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&optics_view) },
                 wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&nano_view) },
             ],
         });
@@ -340,10 +336,10 @@ impl MultiscaleRenderer {
         RenderTargets {
             width,
             height,
-            _geom_tex: geom_tex,
-            geom_view,
-            _color_tex: color_tex,
-            color_view,
+            _absorb_tex: absorb_tex,
+            absorb_view,
+            _optics_tex: optics_tex,
+            optics_view,
             _nano_tex: nano_tex,
             nano_view,
             _nano_depth_tex: nano_depth_tex,
@@ -374,20 +370,20 @@ impl MultiscaleRenderer {
         self.ensure_size(device, width, height);
         queue.write_buffer(&self.cam_buf, 0, bytemuck::bytes_of(cam));
 
-        let vp = sim.vert_ping;
+        let rp_idx = sim.rbc_ping;
 
-        // Pass 1: Scale 2 Cellular Layer (7.82 um PBD RBCs + Platelets/Plasma)
+        // Pass 1: 10,000 Unique 3D Evans-Fung RBCs + 8,192 Live 3D Platelets/Chylomicrons
         {
             let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("cellular_pass"),
+                label: Some("slide_3d_pass"),
                 color_attachments: &[
                     Some(wgpu::RenderPassColorAttachment {
-                        view: &self.targets.geom_view,
+                        view: &self.targets.absorb_view,
                         resolve_target: None,
                         ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
                     }),
                     Some(wgpu::RenderPassColorAttachment {
-                        view: &self.targets.color_view,
+                        view: &self.targets.optics_view,
                         resolve_target: None,
                         ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
                     }),
@@ -396,19 +392,17 @@ impl MultiscaleRenderer {
                 occlusion_query_set: None,
                 timestamp_writes: None,
             });
-            if cam.cell_blend > 0.005 {
-                rp.set_pipeline(&self.cell_pipe);
-                rp.set_bind_group(0, &self.cell_bgs[vp], &[]);
-                // 3x3 tiled copies of MAX_CELLS so panning anywhere across the 10mm drop is seamless!
-                rp.draw(0..6, 0..(MAX_CELLS * 9));
 
-                rp.set_pipeline(&self.plasma_pipe);
-                rp.set_bind_group(0, &self.plasma_bg, &[]);
-                rp.draw(0..6, 0..(MAX_PLASMA * 9));
-            }
+            rp.set_pipeline(&self.rbc_pipe);
+            rp.set_bind_group(0, &self.rbc_bgs[rp_idx], &[]);
+            rp.draw(0..6, 0..sim.params.rbc_count);
+
+            rp.set_pipeline(&self.plasma_pipe);
+            rp.set_bind_group(0, &self.plasma_bg, &[]);
+            rp.draw(0..6, 0..sim.params.plasma_count);
         }
 
-        // Pass 2: Scale 3 Nanoscale Molecular Layer (12,000 real 5.5nm Hb tetramers + 1,600 ATP)
+        // Pass 2: Seamless Scale 3 Nanoscale Interior (12,000 5.5nm Hb tetramers + 1,600 ATP)
         {
             let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("nano_pass"),
@@ -432,7 +426,7 @@ impl MultiscaleRenderer {
             }
         }
 
-        // Pass 3: Master 3-Scale Continuous Zoom Compositor (90mm Dish -> 7.8um RBCs -> 5.5nm Hb!)
+        // Pass 3: Master Beer-Lambert + DIC / Phase-Contrast / Darkfield + Nanoscale Compositor
         {
             let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("composite_pass"),
