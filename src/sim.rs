@@ -13,9 +13,17 @@ pub struct Simulation {
     pub rbc_ping: usize,
     pub plasma_buf: wgpu::Buffer,
 
-    // Interactive atherosclerotic plaque thickness profile along the 760 um straight vessel: [top_um, bot_um]
+    // Interactive atherosclerotic plaque thickness profile along the finite 760 um vessel: [top_um, bot_um]
     pub plaque: [[f32; 2]; PLAQUE_BINS],
     pub plaque_buf: wgpu::Buffer,
+
+    // Per-segment local wall tone multiplier (0.35 vasospasm .. 1.0 normal .. 1.55 micro-aneurysm)
+    pub tone_bins: [f32; PLAQUE_BINS],
+    gpu_tone_prev: [f32; PLAQUE_BINS],
+    gpu_tone_upload: [[f32; 2]; PLAQUE_BINS],
+    pub tone_buf: wgpu::Buffer,
+    tone_dirty: bool,
+    prev_sealed: bool,
 
     _g_counts_buf: wgpu::Buffer,
     _g_items_buf: wgpu::Buffer,
@@ -44,6 +52,9 @@ impl Simulation {
         Self::configure_params_for_mode(&mut params, mode);
 
         let plaque = [[0.0f32; 2]; PLAQUE_BINS];
+        let tone_bins = [1.0f32; PLAQUE_BINS];
+        let gpu_tone_prev = [1.0f32; PLAQUE_BINS];
+        let gpu_tone_upload = [[1.0f32, 1.0f32]; PLAQUE_BINS];
 
         let params_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("sim_params"),
@@ -53,6 +64,11 @@ impl Simulation {
         let plaque_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("plaque_bins"),
             contents: bytemuck::cast_slice(&plaque),
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        });
+        let tone_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("tone_bins"),
+            contents: bytemuck::cast_slice(&gpu_tone_upload),
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
         });
 
@@ -138,11 +154,11 @@ impl Simulation {
         });
         let bgl_rbc = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("bgl_rbc"),
-            entries: &[u_e(0), ro_e(1), rw_e(2), ro_e(3), ro_e(4), ro_e(5)],
+            entries: &[u_e(0), ro_e(1), rw_e(2), ro_e(3), ro_e(4), ro_e(5), ro_e(6)],
         });
         let bgl_pls = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("bgl_pls"),
-            entries: &[u_e(0), rw_e(1), ro_e(2)],
+            entries: &[u_e(0), rw_e(1), ro_e(2), ro_e(3)],
         });
         let bgl_stats = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("bgl_stats"),
@@ -185,10 +201,10 @@ impl Simulation {
             mk_bg("bg_grid_b", &bgl_grid, &[&params_buf, &rbcs_b, &g_counts_buf, &g_items_buf]),
         ];
         let bg_rbc_step = [
-            mk_bg("bg_rbc_ab", &bgl_rbc, &[&params_buf, &rbcs_a, &rbcs_b, &g_counts_buf, &g_items_buf, &plaque_buf]),
-            mk_bg("bg_rbc_ba", &bgl_rbc, &[&params_buf, &rbcs_b, &rbcs_a, &g_counts_buf, &g_items_buf, &plaque_buf]),
+            mk_bg("bg_rbc_ab", &bgl_rbc, &[&params_buf, &rbcs_a, &rbcs_b, &g_counts_buf, &g_items_buf, &plaque_buf, &tone_buf]),
+            mk_bg("bg_rbc_ba", &bgl_rbc, &[&params_buf, &rbcs_b, &rbcs_a, &g_counts_buf, &g_items_buf, &plaque_buf, &tone_buf]),
         ];
-        let bg_plasma_step = mk_bg("bg_pls", &bgl_pls, &[&params_buf, &plasma_buf, &plaque_buf]);
+        let bg_plasma_step = mk_bg("bg_pls", &bgl_pls, &[&params_buf, &plasma_buf, &plaque_buf, &tone_buf]);
         let bg_stats = [
             mk_bg("bg_stats_a", &bgl_stats, &[&params_buf, &rbcs_a, &stats_buf]),
             mk_bg("bg_stats_b", &bgl_stats, &[&params_buf, &rbcs_b, &stats_buf]),
@@ -203,6 +219,12 @@ impl Simulation {
             plasma_buf,
             plaque,
             plaque_buf,
+            tone_bins,
+            gpu_tone_prev,
+            gpu_tone_upload,
+            tone_buf,
+            tone_dirty: false,
+            prev_sealed: false,
             _g_counts_buf: g_counts_buf,
             _g_items_buf: g_items_buf,
             stats_buf,
@@ -250,55 +272,127 @@ impl Simulation {
         }
     }
 
-    /// Exact elliptical Boussinesq/Poiseuille integrated hydraulic resistance:
-    ///   R_rel(x) = R0^4 * (r_y^2 + r_z^2) / (2 * r_y^3 * r_z^3)
-    /// Also scales active vessel RBC count to keep physiological Pries-Secomb H_T (~33.5%)
-    /// across vasodilation, vasoconstriction, and focal plaques (fixes Bugs #5 & #6!).
+    /// Exact elliptical Boussinesq/Poiseuille integrated hydraulic resistance across local tone_bins[128]
+    /// and plaques (supports full 100% total occlusion -> Q = 0.0% stasis + upstream seal coordinates).
+    /// Also scales active vessel RBC count to keep physiological Pries-Secomb H_T (~33.5%).
     pub fn recompute_hemodynamics(&mut self, queue: &wgpu::Queue) {
-        let base_r = VESSEL_BASE_R_UM * self.params.vessel_tone;
         let r0 = VESSEL_BASE_R_UM as f64;
         let r0_4 = r0 * r0 * r0 * r0;
-        let max_pl = (base_r - 2.6).max(0.0);
         let dx_bin = (VESSEL_LEN_UM as f64) / (PLAQUE_BINS as f64);
         let mut sum_res = 0.0f64;
         let mut v_lumen = 0.0f64;
         let mut min_lum = f32::INFINITY;
+        let mut min_rz_at_min = VESSEL_BASE_R_UM;
+        let mut any_sealed_geom = false;
+
+        let mut seal_start: Option<f32> = None;
+        let mut seal_end: f32 = -1.0;
+        let mut seal_peak_x: f32 = -1.0;
+        let mut seal_peak_ry: f32 = f32::INFINITY;
+        let mut seal_closed = false;
 
         for i in 0..PLAQUE_BINS {
-            let pt = self.plaque[i][0].min(max_pl);
-            let pb = self.plaque[i][1].min(max_pl);
-            let r_y = (base_r - 0.5 * (pt + pb)).max(2.2);
+            let eff_tone = (self.params.vessel_tone * self.tone_bins[i]).clamp(TONE_MIN, TONE_MAX);
+            self.gpu_tone_upload[i] = [eff_tone, self.gpu_tone_prev[i]];
+            if (eff_tone - self.gpu_tone_prev[i]).abs() > 1e-4 {
+                self.tone_dirty = true;
+            }
+            let base_r = VESSEL_BASE_R_UM * eff_tone;
+            let pt = self.plaque[i][0].max(0.0);
+            let pb = self.plaque[i][1].max(0.0);
+            let r_y = (base_r - 0.5 * (pt + pb)).max(0.0);
             let r_z = base_r.max(4.5);
             let lum_d = r_y * 2.0;
+            let bx = (i as f32 + 0.5) * (VESSEL_LEN_UM / PLAQUE_BINS as f32);
+
             if lum_d < min_lum {
                 min_lum = lum_d;
+                min_rz_at_min = r_z;
             }
-            let ry = r_y as f64;
+            if r_y <= 0.08 {
+                any_sealed_geom = true;
+            }
+            if !seal_closed {
+                if r_y < SEAL_MIN_RY_UM {
+                    if seal_start.is_none() {
+                        seal_start = Some((i as f32) * (VESSEL_LEN_UM / PLAQUE_BINS as f32));
+                    }
+                    seal_end = ((i + 1) as f32) * (VESSEL_LEN_UM / PLAQUE_BINS as f32);
+                    if r_y < seal_peak_ry {
+                        seal_peak_ry = r_y;
+                        seal_peak_x = bx;
+                    }
+                } else if seal_start.is_some() {
+                    seal_closed = true;
+                }
+            }
+
+            let ry_eff = (r_y.max(0.08)) as f64;
             let rz = r_z as f64;
-            sum_res += r0_4 * (ry * ry + rz * rz) / (2.0 * ry * ry * ry * rz * rz * rz);
-            v_lumen += std::f64::consts::PI * ry * rz * dx_bin;
+            sum_res += r0_4 * (ry_eff * ry_eff + rz * rz) / (2.0 * ry_eff * ry_eff * ry_eff * rz * rz * rz);
+            v_lumen += std::f64::consts::PI * (r_y as f64) * rz * dx_bin;
         }
-        let mean_res = (sum_res / PLAQUE_BINS as f64).max(0.08);
-        self.params.flow_q_scale = (1.0 / mean_res).clamp(0.02, 5.5) as f32;
+
+        let is_sealed = seal_start.is_some();
+        if let Some(xs) = seal_start {
+            self.params.seal_x_start = xs;
+            self.params.seal_x_end = seal_end;
+            self.params.seal_peak_x = seal_peak_x;
+            if !self.prev_sealed {
+                self.params.occl_compaction = 1.0;
+            }
+        } else {
+            self.params.seal_x_start = -1.0;
+            self.params.seal_x_end = -1.0;
+            self.params.seal_peak_x = -1.0;
+            self.params.occl_compaction = 0.0;
+        }
+        self.prev_sealed = is_sealed;
+
+        if any_sealed_geom || min_lum <= 0.25 {
+            self.params.flow_q_scale = 0.0;
+        } else {
+            let mean_res = (sum_res / PLAQUE_BINS as f64).max(0.08);
+            let steric_gate = ((min_lum - 0.25) / 1.45).clamp(0.0, 1.0);
+            let steric_sq = steric_gate * steric_gate;
+            self.params.flow_q_scale = ((1.0 / mean_res).clamp(0.0, 6.0) as f32) * steric_sq;
+        }
         self.params.min_lumen_um = min_lum;
 
         if self.params.sim_mode == SimMode::ArterioleVessel as u32 {
+            let old_count = self.params.rbc_count;
             let target_rbcs = ((VESSEL_TARGET_HT * v_lumen) / RBC_VOL_UM3)
                 .round()
-                .clamp(320.0, VESSEL_RBCS_CAP as f64) as u32;
+                .clamp(240.0, VESSEL_RBCS_CAP as f64) as u32;
+            // Keep prev_rbc_count at the smaller pre-dilation count until step_seconds wakes new slots!
+            if target_rbcs > old_count {
+                self.params.prev_rbc_count = self.params.prev_rbc_count.min(old_count);
+            } else {
+                self.params.prev_rbc_count = target_rbcs;
+            }
             self.params.rbc_count = target_rbcs;
             self.params.tube_hct = ((target_rbcs as f64 * RBC_VOL_UM3) / v_lumen.max(1.0)) as f32;
-            let u_mean = VESSEL_BASE_U_MEAN_UM_S * self.params.drive_pressure * self.params.flow_q_scale;
-            // Exact wall shear rate of k = 2.85 blunted plug profile: (k + 2) * u_mean / R
-            self.params.wall_shear_rate = (4.85 * u_mean) / base_r.max(2.0);
+            let u_mean_base = VESSEL_BASE_U_MEAN_UM_S * self.params.drive_pressure * self.params.flow_q_scale;
+            let ref_r = VESSEL_BASE_R_UM * self.params.vessel_tone;
+            self.params.wall_shear_rate = (4.85 * u_mean_base) / ref_r.max(2.0);
+            let min_ry = (min_lum * 0.5).max(0.5);
+            let area_ratio = ((VESSEL_BASE_R_UM * VESSEL_BASE_R_UM) / (min_ry * min_rz_at_min).max(1.0)).clamp(0.35, 16.0);
+            let u_mean_throat = u_mean_base * area_ratio;
+            self.params.peak_shear_rate = if self.params.flow_q_scale <= 0.0001 {
+                0.0
+            } else {
+                (4.85 * u_mean_throat) / min_ry.max(1.0)
+            };
             // Reynolds number Re = rho * v * D / mu_app (rho = 1055 kg/m^3, mu_app ~ 2.4 mPa*s at D = 36 um)
-            self.params.reynolds_num = (1055.0 * (u_mean as f64 * 1e-6) * (min_lum as f64 * 1e-6) / 0.0024) as f32;
+            self.params.reynolds_num = (1055.0 * (u_mean_throat as f64 * 1e-6) * (min_lum.max(0.0) as f64 * 1e-6) / 0.0024) as f32;
         } else {
             self.params.tube_hct = 0.0;
             self.params.wall_shear_rate = 0.0;
+            self.params.peak_shear_rate = 0.0;
             self.params.reynolds_num = 0.0;
         }
         queue.write_buffer(&self.plaque_buf, 0, bytemuck::cast_slice(&self.plaque));
+        queue.write_buffer(&self.tone_buf, 0, bytemuck::cast_slice(&self.gpu_tone_upload));
     }
 
     pub fn clear_plaques(&mut self, queue: &wgpu::Queue) {
@@ -306,39 +400,102 @@ impl Simulation {
         self.recompute_hemodynamics(queue);
     }
 
-    /// Apply a clean realistic asymmetric focal atherosclerotic plaque at the vessel midpoint (`stenosis_frac` in 0..0.85)
+    pub fn reset_wall(&mut self, queue: &wgpu::Queue) {
+        self.plaque = [[0.0; 2]; PLAQUE_BINS];
+        self.tone_bins = [1.0; PLAQUE_BINS];
+        self.params.vessel_tone = 1.0;
+        self.recompute_hemodynamics(queue);
+    }
+
+    /// Apply a clean realistic asymmetric focal atherosclerotic plaque at the vessel midpoint (`stenosis_frac` in 0..=1.0).
+    /// At `1.0`, upper and lower fibrous caps meet and seal the lumen cleanly to `0.0 um`!
     pub fn set_focal_plaque(&mut self, queue: &wgpu::Queue, stenosis_frac: f32) {
         self.plaque = [[0.0; 2]; PLAQUE_BINS];
-        let base_r = VESSEL_BASE_R_UM * self.params.vessel_tone;
-        let total_narrow = (base_r * 2.0) * stenosis_frac.clamp(0.0, 0.86);
+        let frac = stenosis_frac.clamp(0.0, 1.0);
+        if frac <= 0.0001 {
+            self.recompute_hemodynamics(queue);
+            return;
+        }
+        let mut shapes = [(0.0f32, 0.0f32); PLAQUE_BINS];
+        let mut peak_sum = 0.0f32;
+        let mut peak_bin = PLAQUE_BINS / 2;
         for i in 0..PLAQUE_BINS {
             let x = (i as f32 + 0.5) * (VESSEL_LEN_UM / PLAQUE_BINS as f32);
-            // Asymmetric focal lipid/fibrous plaque centered at x = 380 um (~120 um smooth length)
             let dx1 = (x - 380.0) / 48.0;
             let bump_top = (-dx1 * dx1).exp();
             let dx2 = (x - 395.0) / 56.0;
             let bump_bot = (-dx2 * dx2).exp();
-            self.plaque[i][0] = total_narrow * 0.64 * bump_top;
-            self.plaque[i][1] = total_narrow * 0.36 * bump_bot;
+            let st = 0.64 * bump_top;
+            let sb = 0.36 * bump_bot;
+            shapes[i] = (st, sb);
+            if st + sb > peak_sum {
+                peak_sum = st + sb;
+                peak_bin = i;
+            }
+        }
+        let mid_tone = (self.params.vessel_tone * self.tone_bins[peak_bin]).clamp(TONE_MIN, TONE_MAX);
+        let base_r_mid = VESSEL_BASE_R_UM * mid_tone;
+        // Over-close slightly at 99-100% so upper and lower caps visibly kiss along a tight ~16-22 um seam!
+        let over_seal = if frac >= 0.99 { 1.09 } else { 1.0 };
+        let total_narrow = (base_r_mid * 2.0) * frac * over_seal / peak_sum.max(0.1);
+        for i in 0..PLAQUE_BINS {
+            self.plaque[i][0] = total_narrow * shapes[i].0;
+            self.plaque[i][1] = total_narrow * shapes[i].1;
         }
         self.recompute_hemodynamics(queue);
     }
 
-    /// Interactive brush to sculpt (delta > 0) or remove (delta < 0) plaque along the upper or lower vessel wall!
+    /// Finite non-wrapping brush to sculpt (delta > 0) or remove (delta < 0) plaque up to full 100% occlusion!
     pub fn paint_plaque(&mut self, queue: &wgpu::Queue, x_um: f32, y_um: f32, radius_um: f32, delta_um: f32) {
+        if x_um < -radius_um || x_um > VESSEL_LEN_UM + radius_um {
+            return;
+        }
         let is_top = y_um < VESSEL_CENTER_Y_UM;
-        let max_h = (VESSEL_BASE_R_UM * self.params.vessel_tone * 1.45).min(28.0);
         let sigma = radius_um.max(14.0) * 0.55;
+        let side = if is_top { 0 } else { 1 };
         for i in 0..PLAQUE_BINS {
             let bx = (i as f32 + 0.5) * (VESSEL_LEN_UM / PLAQUE_BINS as f32);
-            let mut dx = bx - x_um;
-            if dx > VESSEL_LEN_UM * 0.5 { dx -= VESSEL_LEN_UM; }
-            else if dx < -VESSEL_LEN_UM * 0.5 { dx += VESSEL_LEN_UM; }
+            let dx = bx - x_um; // Finite segment — NO wrap across 0 / 760!
             let w = (-(dx * dx) / (2.0 * sigma * sigma)).exp();
             if w > 0.01 {
-                let side = if is_top { 0 } else { 1 };
+                let eff_tone = (self.params.vessel_tone * self.tone_bins[i]).clamp(TONE_MIN, TONE_MAX);
+                let max_h = VESSEL_BASE_R_UM * eff_tone * 2.05;
                 self.plaque[i][side] = (self.plaque[i][side] + delta_um * w).clamp(0.0, max_h);
             }
+        }
+        self.recompute_hemodynamics(queue);
+    }
+
+    /// Finite non-wrapping brush to locally constrict (delta < 0, vasospasm) or dilate (delta > 0, micro-aneurysm) the wall!
+    pub fn paint_tone(&mut self, queue: &wgpu::Queue, x_um: f32, radius_um: f32, delta_tone: f32) {
+        if x_um < -radius_um || x_um > VESSEL_LEN_UM + radius_um {
+            return;
+        }
+        let sigma = radius_um.max(18.0) * 0.62;
+        let gt = self.params.vessel_tone.max(0.2);
+        let min_local = TONE_MIN / gt;
+        let max_local = TONE_MAX / gt;
+        for i in 0..PLAQUE_BINS {
+            let bx = (i as f32 + 0.5) * (VESSEL_LEN_UM / PLAQUE_BINS as f32);
+            let dx = bx - x_um; // Finite segment — NO wrap across 0 / 760!
+            let w = (-(dx * dx) / (2.0 * sigma * sigma)).exp();
+            if w > 0.01 {
+                self.tone_bins[i] = (self.tone_bins[i] + delta_tone * w).clamp(min_local, max_local);
+            }
+        }
+        self.recompute_hemodynamics(queue);
+    }
+
+    /// Apply a local smooth focal constriction or dilation bump at `center_x_um` (for verification captures / tests).
+    pub fn set_local_tone_bump(&mut self, queue: &wgpu::Queue, center_x_um: f32, sigma_um: f32, target_tone: f32) {
+        let gt = self.params.vessel_tone.max(0.2);
+        for i in 0..PLAQUE_BINS {
+            let bx = (i as f32 + 0.5) * (VESSEL_LEN_UM / PLAQUE_BINS as f32);
+            let dx = (bx - center_x_um) / sigma_um.max(8.0);
+            let w = (-dx * dx).exp();
+            let cur = self.tone_bins[i] * gt;
+            let blended = (cur + (target_tone - cur) * w).clamp(TONE_MIN, TONE_MAX);
+            self.tone_bins[i] = blended / gt;
         }
         self.recompute_hemodynamics(queue);
     }
@@ -377,30 +534,54 @@ impl Simulation {
         match mode {
             SimMode::StillSlide => {
                 let sd = SLIDE_DEPTH_UM;
-                // Seed organic curved 3-7 cell Rouleaux chains (~28% of slide population)
-                while placed < (MAX_RBCS as usize * 28 / 100) && placed + 8 < MAX_RBCS as usize {
-                    let stack_len = rng.gen_range(3..=7);
-                    let mut px = rng.gen_range(32.0..(SLIDE_W_UM - 32.0));
-                    let mut py = rng.gen_range(32.0..(SLIDE_H_UM - 32.0));
-                    let mut pz = rng.gen_range(4.2..(sd - 5.2));
-                    let mut phi: f32 = rng.gen_range(0.0..std::f32::consts::TAU);
-                    let mut az: f32 = rng.gen_range(-0.22..0.22);
+                // Seed organic sinuous 6-13 cell curved Rouleaux chains with Y/T branches (~34% of slide population)
+                // Grounded closer to the bottom coverslip (real wet-mount RBC settling!)
+                let mut branch_anchors: Vec<([f32; 3], [f32; 3])> = Vec::with_capacity(256);
+                while placed < (MAX_RBCS as usize * 34 / 100) && placed + 14 < MAX_RBCS as usize {
+                    let do_branch = !branch_anchors.is_empty() && rng.gen::<f32>() < 0.28;
+                    let (mut px, mut py, mut pz, mut phi, mut az, stack_len): (f32, f32, f32, f32, f32, usize) = if do_branch {
+                        let idx = rng.gen_range(0..branch_anchors.len());
+                        let (anc, ax) = branch_anchors[idx];
+                        let side_ang = ax[1].atan2(ax[0]) + if rng.gen_bool(0.5) { 1.15 } else { -1.15 } + rng.gen_range(-0.22..0.22);
+                        let start_off = 6.6;
+                        (
+                            anc[0] + side_ang.cos() * start_off,
+                            anc[1] + side_ang.sin() * start_off,
+                            anc[2] + rng.gen_range(-0.6..0.6),
+                            side_ang,
+                            rng.gen_range(-0.18..0.18),
+                            rng.gen_range(3..=7),
+                        )
+                    } else {
+                        (
+                            rng.gen_range(36.0..(SLIDE_W_UM - 36.0)),
+                            rng.gen_range(36.0..(SLIDE_H_UM - 36.0)),
+                            rng.gen_range(2.6..8.2),
+                            rng.gen_range(0.0..std::f32::consts::TAU),
+                            rng.gen_range(-0.18..0.18),
+                            rng.gen_range(5..=12),
+                        )
+                    };
 
-                    for _k in 0..stack_len {
-                        let ax_x = phi.cos() * (1.0 - az * az).max(0.0).sqrt();
-                        let ax_y = phi.sin() * (1.0 - az * az).max(0.0).sqrt();
-                        let ax_z = az;
-                        let inv = (ax_x * ax_x + ax_y * ax_y + ax_z * ax_z).sqrt().max(1e-4);
-                        let (nx, ny, nz) = (ax_x / inv, ax_y / inv, ax_z / inv);
+                    for k in 0..stack_len {
+                        let xy = (1.0 - az * az).max(0.0).sqrt();
+                        let (nx, ny, nz) = (phi.cos() * xy, phi.sin() * xy, az);
+                        let inv = (nx * nx + ny * ny + nz * nz).sqrt().max(1e-4);
+                        let (nx, ny, nz) = (nx / inv, ny / inv, nz / inv);
                         let morph = Self::random_morph_var(&mut rng);
                         let rad = RBC_RADIUS_UM * Self::gaussian_rad_scale(&mut rng) * if morph < -0.5 { 1.10 } else { 1.0 };
-                        let pitch = rad * 0.658 + 0.03; // Matches actual nested rim height + 30 nm gap!
+                        // Matches exact Evans-Fung nested rim contact (2.42 um for R=3.91 -> ~30-40 nm depletion gap!)
+                        let pitch = rad * 0.625 + 0.02;
+                        let p_c = [px.clamp(6.0, SLIDE_W_UM - 6.0), py.clamp(6.0, SLIDE_H_UM - 6.0), pz.clamp(1.9, sd - 2.2)];
+                        if k >= 1 && k + 1 < stack_len && branch_anchors.len() < 400 && !do_branch && rng.gen::<f32>() < 0.25 {
+                            branch_anchors.push((p_c, [nx, ny, nz]));
+                        }
                         rbcs[placed] = Rbc3D {
-                            pos_r: [px.clamp(6.0, SLIDE_W_UM - 6.0), py.clamp(6.0, SLIDE_H_UM - 6.0), pz.clamp(2.2, sd - 2.2), rad],
+                            pos_r: [p_c[0], p_c[1], p_c[2], rad],
                             vel_o2: [0.0, 0.0, 0.0, 0.96],
                             axis_atp: [nx, ny, nz, 1.0],
                             omega_ph: [0.0, 0.0, 0.0, rng.gen_range(0.0..std::f32::consts::TAU)],
-                            deform: [0.0; 4],
+                            deform: [0.0, if k > 0 && k + 1 < stack_len { 0.42 } else { 0.22 }, 0.0, 0.0],
                             indent: [0.0; 4],
                             traits: [rng.gen_range(0.84..1.16), morph, rng.gen_range(0.85..1.15), rng.gen_range(0.92..1.08)],
                             state: [1, 1, 0, placed as u32],
@@ -408,9 +589,9 @@ impl Simulation {
                         px += nx * pitch;
                         py += ny * pitch;
                         pz += nz * pitch;
-                        // Gentle curvature per disc produces lifelike sinuous chains instead of rigid rods
-                        phi += rng.gen_range(-0.14..0.14);
-                        az = (az + rng.gen_range(-0.07..0.07)).clamp(-0.34, 0.34);
+                        // Gentle organic sinuous bend along chain
+                        phi += rng.gen_range(-0.20..0.20);
+                        az = (az + rng.gen_range(-0.08..0.08)).clamp(-0.32, 0.32);
                         placed += 1;
                     }
                 }
@@ -418,14 +599,19 @@ impl Simulation {
                 while placed < MAX_RBCS as usize {
                     let x = rng.gen_range(6.0..(SLIDE_W_UM - 6.0));
                     let y = rng.gen_range(6.0..(SLIDE_H_UM - 6.0));
-                    let z = rng.gen_range(2.2..(sd - 2.2));
-                    let u: f32 = rng.gen();
-                    let nz: f32 = if u < 0.72 {
-                        rng.gen_range(0.86..1.0) * if rng.gen_bool(0.5) { 1.0 } else { -1.0 }
-                    } else if u < 0.91 {
-                        rng.gen_range(0.38..0.86) * if rng.gen_bool(0.5) { 1.0 } else { -1.0 }
+                    // Grounded wet-mount distribution: ~80% settled near bottom coverslip, ~20% gently higher for bokeh depth
+                    let z = if rng.gen::<f32>() < 0.80 {
+                        rng.gen_range(1.7..7.4)
                     } else {
-                        rng.gen_range(-0.38..0.38)
+                        rng.gen_range(7.4..(sd - 2.3))
+                    };
+                    let u: f32 = rng.gen();
+                    let nz: f32 = if u < 0.74 {
+                        rng.gen_range(0.88..1.0) * if rng.gen_bool(0.5) { 1.0 } else { -1.0 }
+                    } else if u < 0.92 {
+                        rng.gen_range(0.42..0.88) * if rng.gen_bool(0.5) { 1.0 } else { -1.0 }
+                    } else {
+                        rng.gen_range(-0.42..0.42)
                     };
                     let xy_r = (1.0 - nz * nz).max(0.0).sqrt();
                     let phi = rng.gen_range(0.0..std::f32::consts::TAU);
@@ -444,6 +630,7 @@ impl Simulation {
                     };
                     placed += 1;
                 }
+                Self::relax_slide_overlaps(&mut rbcs, MAX_RBCS as usize);
             }
             SimMode::ArterioleVessel => {
                 // Pre-seed full VESSEL_RBCS_CAP pool (6,400 slots) so vasodilation reveals healthy cells cleanly!
@@ -528,10 +715,18 @@ impl Simulation {
         self.params.heart_phase = 0.20;
         self.params.vessel_tone = 1.0;
         self.params.drive_pressure = 1.0;
+        self.params.occl_compaction = 0.0;
+        self.prev_sealed = false;
         self.plaque = [[0.0; 2]; PLAQUE_BINS];
+        self.tone_bins = [1.0; PLAQUE_BINS];
+        self.gpu_tone_prev = [1.0; PLAQUE_BINS];
+        self.gpu_tone_upload = [[1.0, 1.0]; PLAQUE_BINS];
+        self.tone_dirty = false;
         Self::configure_params_for_mode(&mut self.params, mode);
+        self.params.prev_rbc_count = self.params.rbc_count;
         self.rbc_ping = 0;
         self.recompute_hemodynamics(queue);
+        self.params.prev_rbc_count = self.params.rbc_count;
 
         let (rbcs, plasma) = Self::generate_initial_state(seed, mode, &self.params, &self.plaque);
         queue.write_buffer(&self.rbcs_a, 0, bytemuck::cast_slice(&rbcs));
@@ -557,12 +752,15 @@ impl Simulation {
         let wg_rbc = (self.params.rbc_count + 127) / 128;
         let wg_plasma = (self.params.plasma_count + 255) / 256;
 
-        for _ in 0..substeps {
+        for step_i in 0..substeps {
             self.params.tick = self.params.tick.wrapping_add(1);
             self.params.dt = dt_sub;
             self.params.time += dt_sub;
             let beats_per_sec = self.params.heart_bpm / 60.0;
             self.params.heart_phase = (self.params.heart_phase + beats_per_sec * dt_sub).rem_euclid(1.0);
+            if self.params.seal_x_start >= 0.0 && self.params.occl_compaction > 0.0 {
+                self.params.occl_compaction *= (-dt_sub / 2.6).exp();
+            }
             queue.write_buffer(&self.params_buf, 0, bytemuck::bytes_of(&self.params));
 
             let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("sim_substep") });
@@ -594,6 +792,20 @@ impl Simulation {
 
             self.rbc_ping = r_out;
             queue.submit(Some(enc.finish()));
+
+            // Apply one-shot affine radial dilation stretch & waking-slot scatter ONLY on substep 0!
+            if step_i == 0 {
+                self.params.prev_rbc_count = self.params.rbc_count;
+                if self.tone_dirty {
+                    for i in 0..PLAQUE_BINS {
+                        let cur = self.gpu_tone_upload[i][0];
+                        self.gpu_tone_prev[i] = cur;
+                        self.gpu_tone_upload[i][1] = cur;
+                    }
+                    self.tone_dirty = false;
+                    queue.write_buffer(&self.tone_buf, 0, bytemuck::cast_slice(&self.gpu_tone_upload));
+                }
+            }
         }
     }
 
@@ -666,15 +878,10 @@ impl Simulation {
         let rbcs = self.read_all_rbcs(device, queue);
         let mut best: Option<(u32, Rbc3D, f32)> = None;
         let max_d2 = max_dist_um * max_dist_um;
-        let is_vessel = self.params.sim_mode == SimMode::ArterioleVessel as u32;
 
         for (i, &c) in rbcs.iter().take(self.params.rbc_count as usize).enumerate() {
             if c.state[0] != 1 { continue; }
-            let mut dx = c.pos_r[0] - world_um[0] as f32;
-            if is_vessel {
-                if dx > VESSEL_LEN_UM * 0.5 { dx -= VESSEL_LEN_UM; }
-                else if dx < -VESSEL_LEN_UM * 0.5 { dx += VESSEL_LEN_UM; }
-            }
+            let dx = c.pos_r[0] - world_um[0] as f32;
             let dy = c.pos_r[1] - world_um[1] as f32;
             let d2 = dx * dx + dy * dy;
             if d2 < max_d2 && best.map_or(true, |b| d2 < b.2) {
@@ -682,5 +889,63 @@ impl Simulation {
             }
         }
         best.map(|(id, c, _)| (id, c))
+    }
+
+    fn relax_slide_overlaps(rbcs: &mut [Rbc3D], count: usize) {
+        let gw = 100usize;
+        let gh = 63usize;
+        let mut buckets: Vec<Vec<usize>> = vec![Vec::new(); gw * gh];
+        let disc_ext = |dx: f32, dy: f32, dz: f32, nx: f32, ny: f32, nz: f32, r: f32| -> f32 {
+            // Exact convex-hull support function of Evans-Fung disc (fixes 45 deg ellipsoid underestimate!)
+            let h = r * 0.329;
+            let cn = (dx * nx + dy * ny + dz * nz).abs();
+            let sn = (1.0 - cn * cn).max(0.0).sqrt();
+            (sn * r).max(sn * (0.7071 * r) + cn * h)
+        };
+        for _iter in 0..8 {
+            for b in &mut buckets { b.clear(); }
+            for i in 0..count {
+                let gx = ((rbcs[i].pos_r[0] / SLIDE_W_UM) * gw as f32).clamp(0.0, (gw - 1) as f32) as usize;
+                let gy = ((rbcs[i].pos_r[1] / SLIDE_H_UM) * gh as f32).clamp(0.0, (gh - 1) as f32) as usize;
+                buckets[gy * gw + gx].push(i);
+            }
+            for i in 0..count {
+                let pi = rbcs[i].pos_r;
+                let ai = rbcs[i].axis_atp;
+                let gx0 = ((pi[0] / SLIDE_W_UM) * gw as f32).clamp(0.0, (gw - 1) as f32) as i32;
+                let gy0 = ((pi[1] / SLIDE_H_UM) * gh as f32).clamp(0.0, (gh - 1) as f32) as i32;
+                let mut push = [0.0f32; 3];
+                for dy in -1..=1 {
+                    let gy = gy0 + dy;
+                    if gy < 0 || gy >= gh as i32 { continue; }
+                    for dx in -1..=1 {
+                        let gx = gx0 + dx;
+                        if gx < 0 || gx >= gw as i32 { continue; }
+                        for &j in &buckets[gy as usize * gw + gx as usize] {
+                            if j == i { continue; }
+                            let pj = rbcs[j].pos_r;
+                            let aj = rbcs[j].axis_atp;
+                            let dv = [pi[0] - pj[0], pi[1] - pj[1], pi[2] - pj[2]];
+                            let d2 = dv[0] * dv[0] + dv[1] * dv[1] + dv[2] * dv[2];
+                            if d2 > 82.0 || d2 < 1e-6 { continue; }
+                            let dist = d2.sqrt();
+                            let dir = [dv[0] / dist, dv[1] / dist, dv[2] / dist];
+                            let ei = disc_ext(dir[0], dir[1], dir[2], ai[0], ai[1], ai[2], pi[3]);
+                            let ej = disc_ext(dir[0], dir[1], dir[2], aj[0], aj[1], aj[2], pj[3]);
+                            let eq = (ei + ej) * 0.96;
+                            if dist < eq {
+                                let sep = ((eq - dist) * 0.42).min(1.0);
+                                push[0] += dir[0] * sep;
+                                push[1] += dir[1] * sep;
+                                push[2] += dir[2] * sep;
+                            }
+                        }
+                    }
+                }
+                rbcs[i].pos_r[0] = (pi[0] + push[0]).clamp(4.0, SLIDE_W_UM - 4.0);
+                rbcs[i].pos_r[1] = (pi[1] + push[1]).clamp(4.0, SLIDE_H_UM - 4.0);
+                rbcs[i].pos_r[2] = (pi[2] + push[2]).clamp(1.6, SLIDE_DEPTH_UM - 1.6);
+            }
+        }
     }
 }

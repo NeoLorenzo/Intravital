@@ -22,7 +22,7 @@ pub struct SlideRenderer {
     hb_lut_view: wgpu::TextureView,
     rbc_absorb_pipe: wgpu::RenderPipeline,
     rbc_front_pipe: wgpu::RenderPipeline,
-    pls_absorb_pipe: wgpu::RenderPipeline,
+    pls_df_pipe: wgpu::RenderPipeline,
     comp_pipe: wgpu::RenderPipeline,
 
     rbc_bgs: [wgpu::BindGroup; 2],
@@ -61,9 +61,9 @@ impl SlideRenderer {
             vessel_tone: 1.0,
             heart_phase: 0.2,
             vessel_pathology: 0,
-            pad0: 0,
-            pad1: 0,
-            pad2: 0,
+            flow_q_scale: 1.0,
+            min_lumen_um: VESSEL_BASE_R_UM * 2.0,
+            seal_x_start: -1.0,
         };
         let cam_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("camera_uniforms"),
@@ -160,6 +160,7 @@ impl SlideRenderer {
                 },
                 ro_buf(4, wgpu::ShaderStages::FRAGMENT),
                 tex_ent(5),
+                ro_buf(6, wgpu::ShaderStages::FRAGMENT),
             ],
         });
 
@@ -199,9 +200,16 @@ impl SlideRenderer {
             })
         };
 
+        let depth_ro = wgpu::DepthStencilState {
+            format: wgpu::TextureFormat::Depth32Float,
+            depth_write_enabled: false,
+            depth_compare: wgpu::CompareFunction::LessEqual,
+            stencil: wgpu::StencilState::default(),
+            bias: wgpu::DepthBiasState::default(),
+        };
         let rbc_absorb_pipe = mk_rp("rbc_absorb", &bgl_rbc, &rbc_sh, "fs_absorb", wgpu::TextureFormat::Rgba16Float, Some(additive), None);
         let rbc_front_pipe = mk_rp("rbc_front", &bgl_rbc, &rbc_sh, "fs_front", wgpu::TextureFormat::Rgba16Float, None, Some(depth_st));
-        let pls_absorb_pipe = mk_rp("pls_absorb", &bgl_pls, &pls_sh, "fs_absorb", wgpu::TextureFormat::Rgba16Float, Some(additive), None);
+        let pls_df_pipe = mk_rp("pls_df", &bgl_pls, &pls_sh, "fs_darkfield", target_format, Some(additive), Some(depth_ro));
         let comp_pipe = mk_rp("comp_pipe", &bgl_comp, &comp_sh, "fs_main", target_format, None, None);
 
         let mk_bg2 = |label: &str, layout: &wgpu::BindGroupLayout, b1: &wgpu::Buffer| {
@@ -230,7 +238,7 @@ impl SlideRenderer {
             hb_lut_view,
             rbc_absorb_pipe,
             rbc_front_pipe,
-            pls_absorb_pipe,
+            pls_df_pipe,
             comp_pipe,
             rbc_bgs,
             plasma_bg,
@@ -278,6 +286,7 @@ impl SlideRenderer {
                 wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::Sampler(lin_sampler) },
                 wgpu::BindGroupEntry { binding: 4, resource: sim.plaque_buf.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(hb_lut_view) },
+                wgpu::BindGroupEntry { binding: 6, resource: sim.tone_buf.as_entire_binding() },
             ],
         });
 
@@ -332,10 +341,6 @@ impl SlideRenderer {
             rp.set_pipeline(&self.rbc_absorb_pipe);
             rp.set_bind_group(0, rbc_bg, &[]);
             rp.draw(0..6, 0..sim.params.rbc_count);
-
-            rp.set_pipeline(&self.pls_absorb_pipe);
-            rp.set_bind_group(0, &self.plasma_bg, &[]);
-            rp.draw(0..6, 0..sim.params.plasma_count);
         }
         {
             // ONLY RBCs write to tex_front + Depth32Float -> ZERO speck depth corruption!
@@ -373,6 +378,27 @@ impl SlideRenderer {
             rp.set_pipeline(&self.comp_pipe);
             rp.set_bind_group(0, &self.targets.comp_bg, &[]);
             rp.draw(0..3, 0..1);
+        }
+        // Dancing Tyndall silver-blue chylomicrons depth-tested against RBC Depth32Float in Cardioid Darkfield!
+        if cam.optics_mode == 3 {
+            let mut rp = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("darkfield_particles_pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: target_view,
+                    resolve_target: None,
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &self.targets.depth_view,
+                    depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            rp.set_pipeline(&self.pls_df_pipe);
+            rp.set_bind_group(0, &self.plasma_bg, &[]);
+            rp.draw(0..6, 0..sim.params.plasma_count);
         }
     }
 

@@ -5,40 +5,42 @@
 - **Rust toolchain note (Windows PowerShell):** Always prepend `$env:PATH = "$env:USERPROFILE\.cargo\bin;$env:PATH";` before `cargo`. If the app window is open, move `target\release\primordial.exe` to `primordial.old.exe` before rebuilding.
 
 ## Current Scope (Strictly Locked by User)
-Two focused cell-scale views only (NO heart model, NO white blood cells yet):
-1. **Straight `21:1` Side-Cut Arteriole (`760 × 36 µm`):** Pries–Secomb `H_T = 33.5%` dynamic pool scaling (`864` constricted / `2,755` healthy / up to `6,400` dilated), `3.9 mm/s` mean physiological flow (`~970 s⁻¹` wall shear, `Re ≈ 0.057` Stokes regime, default `0.08×` high-speed cam), damped arteriolar Windkessel pulse (`72 BPM`, `PI ≈ 0.26`), exact elliptical Boussinesq/Poiseuille resistance, non-Newtonian blunted plug profile (`k = 2.85`, true no-slip), continuity acceleration (`8.25 mm/s` throat peak at `68%` focal stenosis) + smooth post-stenotic shear-induced dispersion, dynamic Fåhræus–Lindqvist CFL (`~2–3 µm`) + shear-compressed glycocalyx, exact 3D Jeffery tumbling (`B = -0.805`) + `Ca` tank-treading/swinging + downstream-signed parachutes, area-conserving Tunica Media (`16–54 µm` lumen inside `60 µm` `world_depth`), organic buckled fenestrated IEL, soft ovoid cross-sectioned SMCs, endothelial nuclear bumps, wavy adventitial collagen, and two pathologies (`Atheroma` scaled illustrative demo vs `Hyaline Arteriolosclerosis` authentic `36 µm` pathology).
-2. **Still Microscope Slide (`800 × 500 × 16 µm`):** `10,000` 3D Evans–Fung RBCs (`V = 94.08 µm³`, Gaussian `RDW-CV ≈ 12.9%`), singularity-free world-space 26-step ray-marcher (exact `f_out` exit remainder, generous `H_b`), volume-conserving elongation/squash, dual-face axial flattening (`deform.y`), smooth lateral indentation, foreground-masked 16-tap Vogel disk bokeh (`Focus Z`), CPU-precomputed `128×128` **Prahl OMLC spectral Beer–Lambert LUT** (`400–700 nm` incl. `414`/`430 nm` Soret peaks, `3200 K` halogen → linear sRGB → exact sRGB gamma), corrected Becke line & diverging-lens inversion, reversible curved Rouleaux (`40 nm` depletion gap, shear-rate breakup, Y-branching, physiological settling), and 4 optically coherent microscopy modes (`Unstained Brightfield`, optical-sectioned `Nomarski DIC`, Zernike positive `Phase Contrast`, hollow `Darkfield`).
+Two focused cell-scale views only (NO heart model, NO white blood cells):
+1. **Finite `21:1` Side-Cut Arteriole (`760 × 36 µm`, `x ∈ [0, 760]`):** Zero tiling/wrapping (`clamp()` on `plaque_bins` & `tone_bins`, non-wrapping spatial grid, fragment clipping at `0` / `760`, beveled perfusion-chamber optical cut edges), continuous infinite flux-weighted blood flow entering at `x = 0` and exiting at `x = 760`, **full `100%` total occlusion** (`0.00 µm` kissing seam, `Q = 0.00%` stasis, decaying upstream pressure-head compaction plug tapering into the seam, `1,676` stasis rouleaux cells, clean flush on reopen), **`128`-bin local vasoconstriction/vasodilation** (`tone_bins[128]`, `0.35×..1.55×`, `64 µm` `Depth32Float`, `7,000`-cell pool), **full radial RBC filling** on global & local dilation (one-shot affine radial stretch + area-weighted slot activation + 3D continuity `u_x, u_y, u_z` + Zydney–Colton outward diffusion), **Right-Click Brush Tool Selector** (`Add Plaque`, `Remove Plaque`, `Constrict Wall`, `Dilate Wall` + `Shift+Right-Drag` invert + `Reset Wall`), **speed down to `0.01×`** (8 presets + logarithmic fine slider + `[`/`]`), corrugated endothelium riding directly on buckled IEL, seamless jittered circumferential SMCs (constant axial pitch), upgraded atheroma (vacuolated foam macrophages, dark-bordered cholesterol needle clefts), and living intravital skeletal-muscle parenchyma.
+2. **Still Microscope Slide (`800 × 500 × 16 µm`, `10,000` 3D RBCs):** Non-clipping `128×128` **scientific CMOS Bayer Prahl OMLC spectral Beer–Lambert LUT** (`400–700 nm`, `2.5 nm` step, `0–128 µm`, monotonic R/G/B with zero `XYZ→sRGB` `r > 1.0` clipping), per-cell Snell/Fresnel rim optical depth across ALL overlapping cells, exact Evans–Fung convex-hull `disc_extent()` + Jacobi PBD + 8-pass startup relaxation, tight `~30–40 nm` sinuous curved & Y-branched rouleaux (`52.1%`), grounded coverslip settling, cell-local echinocyte crenation, paired Becke lines, lateral chromatic aberration, Poisson shot noise, soft pearlescent bias-retarded sinusoidal **Nomarski DIC**, strictly monochrome `546 nm` 2-scale Fourier **Zernike positive Phase Contrast**, and hollow **Cardioid Darkfield** with depth-tested twinkling silver-blue **Tyndall chylomicrons**.
 
 ## Latest Verification Benchmarks & Captures (RTX 4070 · Vulkan)
 - Build: `cargo build --release` — **0 warnings**.
-- Tests: `cargo test --release` — **1 passed, 0 failed**.
+- Tests: `cargo test --release` — **1 passed, 0 failed** (`sample_hb_transmittance_monotonic_no_clipping`).
 - Headless verify & capture command:
   ```powershell
   .\target\release\primordial.exe --bench 2 --capture docs
   ```
-- Still Slide (`10,000` RBCs): `0.26–0.37 ms/frame` compute (`45–64×` real-time), `2.48–3.51 ms/frame` (`~285–404 FPS`) `1440×900` render (`rouleaux=37.2%`, `indented=2499`, `O2=96.9%`).
-- Straight `21:1` Arteriole (`0.08×` high-speed cam): `0.21–0.29 ms/frame` compute, `RBCs=2755 (H_T=33.5%)`, `peak=5.42 mm/s`, `avg=3.94 mm/s`, `shear=970 s^-1`, `Re=0.057`, `Q=100%`.
-- `68%` Focal Atheroma: `min_lumen=12.2 µm`, `RBCs=2533 (H_T=33.5%)`, `Q=54.5%`, `peak_throat=8.25 mm/s`, `Re=0.010`.
-- Vasoconstricted `0.56×`: `min_lumen=20.2 µm`, `RBCs=864 (H_T=33.5%)`, `Q=9.8%` (`0.56⁴`), `shear=170 s^-1`.
-- Captures in `docs/`: `slide_field.png`, `slide_dic.png`, `slide_phase.png`, `slide_darkfield.png`, `vessel_full.png`, `vessel_dic.png`, `vessel_plaque.png`, `vessel_constrict.png`.
+- Uncontended RTX 4070 peak (prior to concurrent open window): `0.24 ms/frame` Still Slide compute (`70×` real-time), `2.03 ms/frame` (`~494 FPS`) `1440×900` render, `0.20 ms/frame` Vessel compute.
+- Final pass run (with concurrent open Primordial window + exact convex-hull `disc_extent` + depth-tested darkfield chylomicrons):
+  - Still Slide: `10,000` RBCs, `rouleaux=5211 (52.1%)`, `O2=96.9%`, `~89 FPS` shared GPU.
+  - Healthy `21:1` Vessel (`0.08×`): `RBCs=2755 (H_T=33.5%)`, `peak=5.39 mm/s`, `avg=3.43 mm/s`, `shear=970 s^-1`, `Re=0.057`, `Q=100%`.
+  - `68%` Focal Atheroma: `min_lumen=11.5 µm`, `RBCs=2528 (H_T=33.5%)`, `Q=51.9%`, `peak_throat=7.89 mm/s`, `peak_shear=4918 s^-1`, `parachutes=12`, `Re=0.030`.
+  - `100%` Total Occlusion: `min_lumen=0.00 µm`, `Q=0.00%`, `seal=[362.2..403.8] µm`, `RBCs=2398`, `avg=0.021 mm/s`, `rouleaux=1676`.
+  - Flush After Reopen: `min_lumen=36.0 µm`, `Q=100.0%`, `peak=5.28 mm/s`, `avg=3.28 mm/s`.
+  - Local Dilate (`1.50×`) + Spasm (`0.48×`): `min_lumen=17.3 µm`, `RBCs=2916 (H_T=33.5%)`, `Q=50.9%`, `peak_shear=4416 s^-1`.
+  - Vasoconstricted `0.56×`: `min_lumen=20.2 µm`, `RBCs=864 (H_T=33.5%)`, `Q=9.8%`, `shear=170 s^-1`.
+- 11 Captures in `docs/`: `slide_field.png`, `slide_dic.png`, `slide_phase.png`, `slide_darkfield.png`, `vessel_full.png`, `vessel_dic.png`, `vessel_plaque.png`, `vessel_endpoints.png`, `vessel_occluded.png`, `vessel_dilate.png`, `vessel_constrict.png`.
 
 ## Key Files
-- `src/optics.rs` — Prahl OMLC spectral Beer–Lambert LUT builder (`128×128` RGBA16F, `400–700 nm`, `414`/`430 nm` Soret peaks, `3200 K` halogen white balance).
-- `src/types.rs` — All GPU structs & constants (`Rbc3D`, `Plasma3D`, `SimParams`, `CameraUniforms`, `PLAQUE_BINS = 128`, `VESSEL_DEPTH_UM = 60.0`, `VESSEL_TARGET_HT = 0.335`).
-- `src/sim.rs` — GPU compute orchestration, exact elliptical Poiseuille conductance, dynamic `H_T` pool scaling, Gaussian RDW, curved Rouleaux seeding, tight substepping (`<= 1/600 s` vessel, `<= 1/120 s` slide).
-- `src/renderer.rs` — 2-pass optical renderer (`fs_absorb` additive oxy/deoxy paths + hardware `Depth32Float` `fs_front` + `tex_hb_lut` linear→sRGB composite).
-- `src/app.rs` & `src/main.rs` — `egui` HUD (with `Atheroma (scaled)` vs `Hyaline (36 µm)` pathology toggle, `0.08×` cam default, shear/`Re`/`H_T` telemetry), headless tests & 8-shot PNG capture.
-- `src/shaders/common.wgsl` — Shared structs & damped arteriolar Windkessel pulse (`PI ≈ 0.26`).
-- `src/shaders/grid.wgsl` — `128×80` slide hash / `128×16` active-band vessel hash.
-- `src/shaders/rbc_step.wgsl` — 3D RBC mechanics (`k_drag = 220`, blunted plug `k = 2.85`, CFL lift, Jeffery + `Ca` TT/swinging, downstream parachutes, shear-rate Rouleaux, post-stenotic dispersion).
-- `src/shaders/plasma_step.wgsl` — Divergence-free plasma chylomicron streamlines (optical `.b` channel only).
-- `src/shaders/render_rbc3d.wgsl` — World-space Evans–Fung 26-step ray-marcher, volume-conserving deform, dual-face flattening, `(L_oxy, L_deoxy, ret_w, L_total)`.
-- `src/shaders/render_particles.wgsl` — `fs_absorb`-only `.b` plasma specks.
-- `src/shaders/render_composite.wgsl` — Linear→sRGB compositor, 16-tap Vogel bokeh, coherent Brightfield/DIC/Phase/Darkfield optics, unified arteriolar wall & plaque histology.
-- `src/shaders/stats.wgsl` — Live GPU telemetry reduction (`50,000 µm/s` ceiling).
-
-## Realism Audit Summary (Fixed in This Upgrade)
-- Fixed all 16 original mathematical/rendering bugs (ray-marcher `f_out - 0.5` bias, missing linear→sRGB gamma, vessel `dy` grid misses, `43.2 µm` dilation depth clip, `124–195%` constricted `H_T`, elliptical Poiseuille conductance formula, unmasked `lens_sign` halo, Rouleaux `target_sp < eq_dist` fighting, 50% backward parachutes, speed-based Rouleaux breakup, middle-rouleau indentation cancellation, `H_b` rim clipping, substep/Euler clamping, missing `plasma_step` `u_y`, wall-poking RBCs, `2400 µm/s` speed ceiling) plus `k_drag = 220` Stokes tracking and unsharp-mask throat speckling.
+- `src/optics.rs` — Non-clipping scientific CMOS Bayer Prahl OMLC spectral Beer–Lambert LUT (`128×128`, `0–128 µm`, `2.5 nm` step, `3200 K` lamp).
+- `src/types.rs` — GPU structs & constants (`VesselBrushTool`, `VESSEL_RBCS_CAP = 7_000`, `VESSEL_DEPTH_UM = 64.0`, `BUCKET_CAP = 48`, `TONE_MIN = 0.35`, `TONE_MAX = 1.55`, `SEAL_MIN_RY_UM = 1.35`).
+- `src/sim.rs` — Finite non-wrapping `paint_plaque` / `paint_tone`, `128`-bin `tone_bins` + `gpu_tone_prev` stretch tracking, `100%` occlusion seal detection & `occl_compaction`, peak throat shear, 8-pass slide overlap relaxation, longer curved Y-branched rouleaux seeding.
+- `src/renderer.rs` — `fs_absorb` + `Depth32Float` `fs_front` + `tex_hb_lut` compositor + depth-tested `pls_df_pipe` for Cardioid Darkfield chylomicrons.
+- `src/app.rs` & `src/main.rs` — `0.01×–4×` speed presets & log slider, `0–100%` stenosis + `100% Occlude`, Right-Click Brush Tool Selector, `Reset Wall`, total-occlusion stasis indicator, stuck-drag release safeguard, 11-shot headless verification.
+- `src/shaders/common.wgsl` — Shared structs & Windkessel pulse (`wrap_x_delta` removed).
+- `src/shaders/grid.wgsl` — `128×80` slide / `128×16` vessel (`VESSEL_GRID_HALF_H_UM = 36.0`, `BUCKET_CAP = 48`).
+- `src/shaders/rbc_step.wgsl` — Exact Evans–Fung convex-hull `disc_extent`, finite grid, 3D continuity (`u_x, u_y, u_z`), affine radial stretch, slot activation, PBD separation, seal barrier & stasis rouleaux boost.
+- `src/shaders/plasma_step.wgsl` — Finite clamped streamlines, radial stretch, seal barrier, inlet respawn.
+- `src/shaders/render_rbc3d.wgsl` — 28-step ray-marcher, finite `[0, 760]` clip, tight gated rouleaux flattening (`k = 0.10`), per-cell Snell/Fresnel `.b` rim depth, stronger parachutes, cell-local echinocyte crenation.
+- `src/shaders/render_particles.wgsl` — Depth-tested Tyndall silver-blue chylomicrons in Cardioid Darkfield only.
+- `src/shaders/render_composite.wgsl` — Coherent Brightfield/DIC/Phase/Darkfield optics, finite perfusion-aperture boundaries, corrugated endothelium/IEL, seamless SMCs, kissing occlusion seam, living parenchyma, color-coded brush rings.
+- `src/shaders/stats.wgsl` — Live GPU telemetry reduction.
 
 ## Important Constraints
 - Never add AI attribution in git commits, PRs, or docs.

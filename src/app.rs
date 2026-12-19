@@ -46,9 +46,9 @@ pub fn build_camera_uniforms(
         vessel_tone: params.vessel_tone,
         heart_phase: params.heart_phase,
         vessel_pathology: params.vessel_pathology,
-        pad0: 0,
-        pad1: 0,
-        pad2: 0,
+        flow_q_scale: params.flow_q_scale,
+        min_lumen_um: params.min_lumen_um,
+        seal_x_start: params.seal_x_start,
     }
 }
 
@@ -107,6 +107,7 @@ struct GpuState {
     time_scale: f64,
     last_frame_t: Instant,
     optics_mode: u32, // 0=Brightfield, 1=DIC, 2=Phase, 3=Darkfield
+    vessel_brush: VesselBrushTool,
     plaque_slider: f32,
     paused: bool,
     hud_visible: bool,
@@ -220,6 +221,7 @@ impl GpuState {
             time_scale: 0.08, // High-speed intravital camera slow-mo for real mm/s arteriolar flow!
             last_frame_t: now,
             optics_mode: 0,
+            vessel_brush: VesselBrushTool::AddPlaque,
             plaque_slider: 0.0,
             paused: false,
             hud_visible: true,
@@ -333,13 +335,39 @@ impl GpuState {
                     self.sim.params.brush_rad_um = (60.0 / self.zoom.max(0.8)).clamp(14.0, 72.0) as f32;
                 }
                 SimMode::ArterioleVessel => {
-                    let erase = self.modifiers.state().shift_key();
+                    let shift = self.modifiers.state().shift_key();
+                    let active_tool = if shift {
+                        match self.vessel_brush {
+                            VesselBrushTool::AddPlaque => VesselBrushTool::RemovePlaque,
+                            VesselBrushTool::RemovePlaque => VesselBrushTool::AddPlaque,
+                            VesselBrushTool::ConstrictWall => VesselBrushTool::DilateWall,
+                            VesselBrushTool::DilateWall => VesselBrushTool::ConstrictWall,
+                        }
+                    } else {
+                        self.vessel_brush
+                    };
                     let rad = (55.0 / self.zoom.max(1.0)).clamp(16.0, 68.0) as f32;
-                    let delta = if erase { -18.0 } else { 14.0 } * real_dt as f32;
-                    let x_wrap = (w[0] as f32).rem_euclid(VESSEL_LEN_UM);
-                    self.sim.paint_plaque(&self.queue, x_wrap, w[1] as f32, rad, delta);
-                    self.sim.params.brush_mode = if erase { 2 } else { 1 };
-                    self.sim.params.brush_pos_um = [w[0] as f32, w[1] as f32];
+                    let wx = w[0] as f32;
+                    let wy = w[1] as f32;
+                    match active_tool {
+                        VesselBrushTool::AddPlaque => {
+                            self.sim.paint_plaque(&self.queue, wx, wy, rad, 18.0 * real_dt as f32);
+                            self.sim.params.brush_mode = 1;
+                        }
+                        VesselBrushTool::RemovePlaque => {
+                            self.sim.paint_plaque(&self.queue, wx, wy, rad, -22.0 * real_dt as f32);
+                            self.sim.params.brush_mode = 2;
+                        }
+                        VesselBrushTool::ConstrictWall => {
+                            self.sim.paint_tone(&self.queue, wx, rad, -0.60 * real_dt as f32);
+                            self.sim.params.brush_mode = 3;
+                        }
+                        VesselBrushTool::DilateWall => {
+                            self.sim.paint_tone(&self.queue, wx, rad, 0.60 * real_dt as f32);
+                            self.sim.params.brush_mode = 4;
+                        }
+                    }
+                    self.sim.params.brush_pos_um = [wx, wy];
                     self.sim.params.brush_rad_um = rad;
                 }
             }
@@ -399,6 +427,7 @@ impl GpuState {
         let mut req_reset = false;
         let mut req_clear_sel = false;
         let mut req_clear_plaque = false;
+        let mut req_reset_wall = false;
         let mut req_recompute_hemo = false;
         let mut req_set_plaque: Option<f32> = None;
 
@@ -416,11 +445,17 @@ impl GpuState {
                     "Microscope Slide · {opt_name} · Focus Z = {:.1} µm",
                     self.focus_z_um
                 ),
-                SimMode::ArterioleVessel => format!(
-                    "Straight Vessel (760 × {:.0} µm) · {opt_name} · Flow {:.0}%",
-                    VESSEL_BASE_R_UM * 2.0 * self.sim.params.vessel_tone,
-                    self.sim.params.flow_q_scale * 100.0
-                ),
+                SimMode::ArterioleVessel => {
+                    let flow_txt = if self.sim.params.min_lumen_um <= 0.25 {
+                        "TOTAL OCCLUSION · 0% STASIS".to_string()
+                    } else {
+                        format!("Flow {:.1}%", self.sim.params.flow_q_scale * 100.0)
+                    };
+                    format!(
+                        "Finite Vessel (760 × {:.0} µm) · {opt_name} · {flow_txt}",
+                        VESSEL_BASE_R_UM * 2.0 * self.sim.params.vessel_tone,
+                    )
+                }
             };
 
             egui::Area::new(egui::Id::new("scale_bar_overlay"))
@@ -496,9 +531,11 @@ impl GpuState {
                     });
 
                     ui.separator();
-                    ui.label(egui::RichText::new("Speed (High-Speed Cam ↔ Real-Time):").strong().size(12.0));
+                    ui.label(egui::RichText::new("Speed (0.01× Slow-Mo ↔ 4×):").strong().size(12.0));
                     ui.horizontal_wrapped(|ui| {
                         for &(spd, lbl) in &[
+                            (0.01, "0.01×"),
+                            (0.02, "0.02×"),
                             (0.04, "0.04×"),
                             (0.08, "0.08× Cam"),
                             (0.25, "0.25×"),
@@ -509,6 +546,13 @@ impl GpuState {
                             ui.selectable_value(&mut self.time_scale, spd, lbl);
                         }
                     });
+                    ui.add(
+                        egui::Slider::new(&mut self.time_scale, 0.01..=4.0)
+                            .logarithmic(true)
+                            .fixed_decimals(2)
+                            .suffix("×")
+                            .text("Fine Speed [ / ]"),
+                    );
 
                     ui.separator();
                     match self.mode {
@@ -540,14 +584,15 @@ impl GpuState {
                             });
                             ui.add_space(4.0);
 
-                            // Vasoconstriction <-> Vasodilation
-                            if ui.add(egui::Slider::new(&mut self.sim.params.vessel_tone, 0.45..=1.50).text("Vessel Tone (Constrict ↔ Dilate)")).changed() {
+                            // Global Vasoconstriction <-> Vasodilation
+                            if ui.add(egui::Slider::new(&mut self.sim.params.vessel_tone, 0.45..=1.50).text("Global Vessel Tone")).changed() {
                                 req_recompute_hemo = true;
                             }
                             ui.horizontal(|ui| {
                                 if ui.button("Constrict").clicked() { self.sim.params.vessel_tone = 0.56; req_recompute_hemo = true; }
                                 if ui.button("Normal 36 µm").clicked() { self.sim.params.vessel_tone = 1.0; req_recompute_hemo = true; }
                                 if ui.button("Dilate").clicked() { self.sim.params.vessel_tone = 1.42; req_recompute_hemo = true; }
+                                if ui.button("Reset Wall").clicked() { self.plaque_slider = 0.0; req_reset_wall = true; }
                             });
 
                             // Plaque / Stenosis & Pathology
@@ -557,15 +602,26 @@ impl GpuState {
                                 ui.selectable_value(&mut self.sim.params.vessel_pathology, 0, "Atheroma (scaled)");
                                 ui.selectable_value(&mut self.sim.params.vessel_pathology, 1, "Hyaline (36 µm)");
                             });
-                            if ui.add(egui::Slider::new(&mut self.plaque_slider, 0.0..=0.84).text("Focal Stenosis")).changed() {
+                            if ui.add(egui::Slider::new(&mut self.plaque_slider, 0.0..=1.0).text("Focal Stenosis")).changed() {
                                 req_set_plaque = Some(self.plaque_slider);
                             }
-                            ui.horizontal(|ui| {
+                            ui.horizontal_wrapped(|ui| {
                                 if ui.button("Clear").clicked() { self.plaque_slider = 0.0; req_clear_plaque = true; }
-                                if ui.button("60% Stenosis").clicked() { self.plaque_slider = 0.60; req_set_plaque = Some(0.60); }
-                                if ui.button("80% Blockage").clicked() { self.plaque_slider = 0.80; req_set_plaque = Some(0.80); }
+                                if ui.button("60%").clicked() { self.plaque_slider = 0.60; req_set_plaque = Some(0.60); }
+                                if ui.button("80%").clicked() { self.plaque_slider = 0.80; req_set_plaque = Some(0.80); }
+                                if ui.button("100% Occlude").clicked() { self.plaque_slider = 1.0; req_set_plaque = Some(1.0); }
                             });
-                            ui.label(egui::RichText::new("Right-drag wall to paint lesion · Shift+Right-drag to clear").weak().size(11.0));
+
+                            // Explicit Right-Click Brush Tool Selector
+                            ui.add_space(4.0);
+                            ui.label(egui::RichText::new("Right-Click Brush Tool:").strong().size(12.0));
+                            ui.horizontal_wrapped(|ui| {
+                                ui.selectable_value(&mut self.vessel_brush, VesselBrushTool::AddPlaque, "Add Plaque");
+                                ui.selectable_value(&mut self.vessel_brush, VesselBrushTool::RemovePlaque, "Remove Plaque");
+                                ui.selectable_value(&mut self.vessel_brush, VesselBrushTool::ConstrictWall, "Constrict Wall");
+                                ui.selectable_value(&mut self.vessel_brush, VesselBrushTool::DilateWall, "Dilate Wall");
+                            });
+                            ui.label(egui::RichText::new("Right-drag wall to apply · Shift+Right-drag inverts tool").weak().size(11.0));
 
                             ui.add_space(4.0);
                             ui.add(egui::Slider::new(&mut self.sim.params.heart_bpm, 40.0..=150.0).text("Pulse Rate (BPM)"));
@@ -573,8 +629,14 @@ impl GpuState {
                             ui.add(egui::Slider::new(&mut self.focus_z_um, 2.0..=(self.sim.params.world_depth - 2.0)).text("Focus Z (µm)"));
 
                             ui.separator();
+                            if self.sim.params.min_lumen_um <= 0.25 {
+                                ui.colored_label(
+                                    egui::Color32::from_rgb(235, 90, 80),
+                                    egui::RichText::new("TOTAL OCCLUSION (0.0 µm) · STASIS (Q = 0.0%)").strong(),
+                                );
+                            }
                             ui.label(format!(
-                                "RBCs: {} (H_T {:.1}%) | Parachutes: {} | Min Lumen: {:.1} µm\nRel Flow Q: {:.0}% | Peak: {:.2} mm/s | Avg: {:.2} mm/s\nWall Shear γ̇: {:.0} s⁻¹ | Re: {:.3} (Stokes regime)",
+                                "RBCs: {} (H_T {:.1}%) | Parachutes: {} | Min Lumen: {:.1} µm\nRel Flow Q: {:.1}% | Peak: {:.2} mm/s | Avg: {:.2} mm/s\nBase γ̇: {:.0} s⁻¹ | Peak γ̇: {:.0} s⁻¹ | Re: {:.3}",
                                 self.stats.intact_rbcs,
                                 self.sim.params.tube_hct * 100.0,
                                 self.stats.parachutes,
@@ -583,6 +645,7 @@ impl GpuState {
                                 self.stats.max_speed_um_s * 0.001,
                                 self.stats.mean_speed_um_s * 0.001,
                                 self.sim.params.wall_shear_rate,
+                                self.sim.params.peak_shear_rate,
                                 self.sim.params.reynolds_num,
                             ));
                         }
@@ -627,6 +690,7 @@ impl GpuState {
             self.sim.params.selected_rbc = INVALID_ID;
         }
         if req_clear_plaque { self.sim.clear_plaques(&self.queue); }
+        if req_reset_wall { self.sim.reset_wall(&self.queue); }
         if let Some(f) = req_set_plaque { self.sim.set_focal_plaque(&self.queue, f); }
         if req_recompute_hemo { self.sim.recompute_hemodynamics(&self.queue); }
         if let Some(tp) = req_teleport {
@@ -697,6 +761,17 @@ impl ApplicationHandler for AppHandler {
         let Some(st) = self.state.as_mut() else { return };
         let resp = st.egui_state.on_window_event(&st.window, &event);
         if resp.consumed {
+            // Always propagate modifier updates and button releases so dragging can never stick over HUD!
+            match &event {
+                WindowEvent::ModifiersChanged(m) => st.modifiers = *m,
+                WindowEvent::MouseInput { state: ElementState::Released, button: MouseButton::Right, .. } => {
+                    st.dragging_right = false;
+                }
+                WindowEvent::MouseInput { state: ElementState::Released, button: MouseButton::Left, .. } => {
+                    st.dragging_left = false;
+                }
+                _ => {}
+            }
             return;
         }
 
@@ -711,15 +786,19 @@ impl ApplicationHandler for AppHandler {
                         KeyCode::KeyH => st.hud_visible = !st.hud_visible,
                         KeyCode::KeyO => st.optics_mode = (st.optics_mode + 1) % 4,
                         KeyCode::BracketLeft => {
-                            const SPEEDS: &[f64] = &[0.04, 0.08, 0.25, 1.0, 2.0, 4.0];
-                            if let Some(i) = SPEEDS.iter().position(|&s| (s - st.time_scale).abs() < 0.01) {
-                                st.time_scale = SPEEDS[i.saturating_sub(1)];
+                            const SPEEDS: &[f64] = &[0.01, 0.02, 0.04, 0.08, 0.25, 1.0, 2.0, 4.0];
+                            if let Some(&prev) = SPEEDS.iter().rev().find(|&&s| s < st.time_scale - 1e-4) {
+                                st.time_scale = prev;
+                            } else {
+                                st.time_scale = SPEEDS[0];
                             }
                         }
                         KeyCode::BracketRight => {
-                            const SPEEDS: &[f64] = &[0.04, 0.08, 0.25, 1.0, 2.0, 4.0];
-                            if let Some(i) = SPEEDS.iter().position(|&s| (s - st.time_scale).abs() < 0.01) {
-                                st.time_scale = SPEEDS[(i + 1).min(SPEEDS.len() - 1)];
+                            const SPEEDS: &[f64] = &[0.01, 0.02, 0.04, 0.08, 0.25, 1.0, 2.0, 4.0];
+                            if let Some(&next) = SPEEDS.iter().find(|&&s| s > st.time_scale + 1e-4) {
+                                st.time_scale = next;
+                            } else {
+                                st.time_scale = *SPEEDS.last().unwrap();
                             }
                         }
                         KeyCode::Tab => {

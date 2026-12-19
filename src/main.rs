@@ -146,13 +146,13 @@ fn run_headless(seconds: f64, capture_dir: Option<String>) {
         }
         let st_pl = sim.read_stats(&device, &queue);
         println!(
-            "[21:1 Vessel 68% Atheroma] min_lumen={:.1} um | RBCs={} (H_T={:.1}%) | Q={:.1}% | peak_throat={:.2} mm/s | pulse_ph={:.2} | parachutes={} | Re={:.3}",
+            "[21:1 Vessel 68% Atheroma] min_lumen={:.1} um | RBCs={} (H_T={:.1}%) | Q={:.1}% | peak_throat={:.2} mm/s | peak_shear={:.0} s^-1 | parachutes={} | Re={:.3}",
             sim.params.min_lumen_um,
             st_pl.intact_rbcs,
             sim.params.tube_hct * 100.0,
             sim.params.flow_q_scale * 100.0,
             st_pl.max_speed_um_s * 0.001,
-            sim.params.heart_phase,
+            sim.params.peak_shear_rate,
             st_pl.parachutes,
             sim.params.reynolds_num
         );
@@ -160,8 +160,64 @@ fn run_headless(seconds: f64, capture_dir: Option<String>) {
         renderer.render_to_png(&device, &queue, &sim, &cam_pl, w, h, &format!("{dir}/vessel_plaque.png")).expect("vessel_plaque");
         println!("Saved {dir}/vessel_plaque.png");
 
-        // Vasoconstricted healthy arteriole (tone = 0.56 -> buckled corrugated IEL, thickened area-conserved media, lower H_T count!)
+        // Finite endpoints shot (zoomed out to show x < 0 and x > 760 clean margins + single non-tiling plaque!)
+        let cam_end = build_camera_uniforms(SimMode::ArterioleVessel, 380.0, VESSEL_CENTER_Y_UM as f64, 1.56, z_mid, w as f32, h as f32, &sim.params, 0);
+        renderer.render_to_png(&device, &queue, &sim, &cam_end, w, h, &format!("{dir}/vessel_endpoints.png")).expect("vessel_endpoints");
+        println!("Saved {dir}/vessel_endpoints.png");
+
+        // 100% TOTAL OCCLUSION (0.0 um lumen, Q = 0.0% stasis, upstream RBC jamming/pile-up against kissing caps!)
+        sim.set_focal_plaque(&queue, 1.0);
+        for _ in 0..140 {
+            sim.step_seconds(&device, &queue, 1.0 / 60.0);
+        }
+        let st_occ = sim.read_stats(&device, &queue);
+        println!(
+            "[21:1 Vessel 100% Occluded] min_lumen={:.2} um | Q={:.2}% | seal=[{:.1}..{:.1}] um | RBCs={} | avg={:.3} mm/s | rouleaux={}",
+            sim.params.min_lumen_um,
+            sim.params.flow_q_scale * 100.0,
+            sim.params.seal_x_start,
+            sim.params.seal_x_end,
+            st_occ.intact_rbcs,
+            st_occ.mean_speed_um_s * 0.001,
+            st_occ.rouleaux_rbcs
+        );
+        let cam_occ = build_camera_uniforms(SimMode::ArterioleVessel, 380.0, VESSEL_CENTER_Y_UM as f64, 8.2, z_mid, w as f32, h as f32, &sim.params, 0);
+        renderer.render_to_png(&device, &queue, &sim, &cam_occ, w, h, &format!("{dir}/vessel_occluded.png")).expect("vessel_occluded");
+        println!("Saved {dir}/vessel_occluded.png");
+
+        // Flush test: erase plaque and confirm flow immediately restores!
         sim.clear_plaques(&queue);
+        for _ in 0..30 {
+            sim.step_seconds(&device, &queue, (1.0 / 60.0) * 0.20);
+        }
+        let st_flush = sim.read_stats(&device, &queue);
+        println!(
+            "[Flush After Reopen] min_lumen={:.1} um | Q={:.1}% | peak={:.2} mm/s | avg={:.2} mm/s",
+            sim.params.min_lumen_um,
+            sim.params.flow_q_scale * 100.0,
+            st_flush.max_speed_um_s * 0.001,
+            st_flush.mean_speed_um_s * 0.001
+        );
+
+        // Local per-segment dilation (1.50x micro-aneurysm @ x=255) + local vasospasm (0.48x @ x=505)
+        // Verifies RBCs smoothly fill the FULL dilated lumen AND spasm thickens media + buckles IEL/endothelium!
+        sim.reset_wall(&queue);
+        sim.set_local_tone_bump(&queue, 255.0, 56.0, 1.50);
+        sim.set_local_tone_bump(&queue, 505.0, 48.0, 0.48);
+        for _ in 0..90 {
+            sim.step_seconds(&device, &queue, (1.0 / 60.0) * 0.25);
+        }
+        let st_dil = sim.read_stats(&device, &queue);
+        println!(
+            "[21:1 Vessel Local Dilate+Spasm] min_lumen={:.1} um | RBCs={} (H_T={:.1}%) | Q={:.1}% | peak_shear={:.0} s^-1",
+            sim.params.min_lumen_um, st_dil.intact_rbcs, sim.params.tube_hct * 100.0, sim.params.flow_q_scale * 100.0, sim.params.peak_shear_rate
+        );
+        let cam_dil = build_camera_uniforms(SimMode::ArterioleVessel, 380.0, VESSEL_CENTER_Y_UM as f64, 3.15, z_mid, w as f32, h as f32, &sim.params, 0);
+        renderer.render_to_png(&device, &queue, &sim, &cam_dil, w, h, &format!("{dir}/vessel_dilate.png")).expect("vessel_dilate");
+        println!("Saved {dir}/vessel_dilate.png");
+
+        // Vasoconstricted healthy arteriole (tone = 0.56 -> buckled corrugated IEL + endothelium, thickened area-conserved media!)
+        sim.reset_wall(&queue);
         sim.params.vessel_tone = 0.56;
         sim.recompute_hemodynamics(&queue);
         for _ in 0..60 {
