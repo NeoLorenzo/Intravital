@@ -1,4 +1,4 @@
-use crate::renderer::MicroscopeRenderer;
+use crate::renderer::BloodRenderer;
 use crate::sim::Simulation;
 use crate::types::*;
 use std::sync::Arc;
@@ -17,7 +17,7 @@ struct GpuState {
     queue: wgpu::Queue,
     config: wgpu::SurfaceConfiguration,
     sim: Simulation,
-    renderer: MicroscopeRenderer,
+    renderer: BloodRenderer,
     egui_ctx: egui::Context,
     egui_state: egui_winit::State,
     egui_renderer: egui_wgpu::Renderer,
@@ -25,31 +25,27 @@ struct GpuState {
 
 pub struct App {
     gpu: Option<GpuState>,
-    initial_cells: u32,
+    rbc_count: u32,
     seed: u64,
 
-    // Camera & optical microscope settings
     cam_center: [f32; 2],
     cam_zoom: f32,
-    lens_mode: u32, // 0=DIC, 1=Real Darkfield, 2=Phase-Contrast, 3=Fluid Currents
-    optical_contrast: f32,
+    view_mode: u32, // 0=Physical Blood (Bright Dish), 1=Molecular Cutaway (Dark Stage), 2=Fluid & O2
+    contrast: f32,
 
-    // Playback & pipette
     paused: bool,
     steps_per_frame: u32,
-    brush_mode: u32, // 1=Stir Vortex, 2=Drop Organics, 3=Drop Monomers, 4=Lamp Spotlight
+    brush_mode: u32, // 1=Stir Vortex, 2=Hypoxic O2 Sink, 3=High-Shear Poke
     brush_radius: f32,
     hud_open: bool,
 
-    // Pointer interaction
     cursor_px: [f32; 2],
     left_dragging: bool,
     left_drag_dist: f32,
     right_dragging: bool,
 
-    // Selection & telemetry
     selected_cell: Option<u32>,
-    selected_data: Option<Cell>,
+    selected_data: Option<RbcCell>,
     follow_selected: bool,
     stats: SimStats,
     last_frame: Instant,
@@ -57,32 +53,28 @@ pub struct App {
     frame_counter: u64,
 }
 
-fn screen_to_world(
-    cam_center: [f32; 2],
-    cam_zoom: f32,
-    px: [f32; 2],
-    viewport: [f32; 2],
-) -> [f32; 2] {
-    let dx = (px[0] - viewport[0] * 0.5) / cam_zoom;
-    let dy = (px[1] - viewport[1] * 0.5) / cam_zoom;
-    [cam_center[0] + dx, cam_center[1] + dy]
+fn screen_to_world(cam_center: [f32; 2], cam_zoom: f32, px: [f32; 2], vp: [f32; 2]) -> [f32; 2] {
+    [
+        cam_center[0] + (px[0] - vp[0] * 0.5) / cam_zoom,
+        cam_center[1] + (px[1] - vp[1] * 0.5) / cam_zoom,
+    ]
 }
 
-fn fit_dish_zoom(viewport: [f32; 2]) -> f32 {
-    let min_dim = viewport[0].min(viewport[1]).max(200.0);
+fn fit_dish_zoom(vp: [f32; 2]) -> f32 {
+    let min_dim = vp[0].min(vp[1]).max(200.0);
     (min_dim / (DISH_RADIUS * 2.22)).clamp(0.16, 4.0)
 }
 
 impl App {
-    pub fn new(initial_cells: u32, seed: u64) -> Self {
+    pub fn new(rbc_count: u32, seed: u64) -> Self {
         Self {
             gpu: None,
-            initial_cells,
+            rbc_count,
             seed,
             cam_center: DISH_CENTER,
-            cam_zoom: 2.2, // Start zoomed in enough to immediately appreciate flexing membranes & real organelles!
-            lens_mode: 0,
-            optical_contrast: 1.05,
+            cam_zoom: 0.44,
+            view_mode: 0,
+            contrast: 1.05,
             paused: false,
             steps_per_frame: 2,
             brush_mode: 1,
@@ -124,16 +116,11 @@ impl App {
 
         if self.right_dragging {
             gpu.sim.params.brush_mode = self.brush_mode;
-            gpu.sim.params.brush_pos_rad_str =
-                [brush_world[0], brush_world[1], self.brush_radius, 1.0];
+            gpu.sim.params.brush_pos_rad_str = [brush_world[0], brush_world[1], self.brush_radius, 1.0];
         } else {
             gpu.sim.params.brush_mode = 0;
         }
         gpu.sim.params.selected_cell = self.selected_cell.unwrap_or(INVALID_ID);
-        gpu.sim.params.selected_lineage = self
-            .selected_data
-            .map(|c| c.lineage_id)
-            .unwrap_or(INVALID_ID);
 
         if !self.paused && self.steps_per_frame > 0 {
             gpu.sim.step_batch(&gpu.device, &gpu.queue, self.steps_per_frame);
@@ -144,10 +131,10 @@ impl App {
         }
 
         if let Some(sel) = self.selected_cell {
-            if self.frame_counter % 4 == 0 {
+            if self.frame_counter % 3 == 0 {
                 let all = gpu.sim.read_all_cells(&gpu.device, &gpu.queue);
                 let c = all[sel as usize];
-                if c.alive == 1 || c.alive == 2 {
+                if c.alive != 0 {
                     if self.follow_selected {
                         self.cam_center = c.centroid;
                     }
@@ -177,35 +164,25 @@ impl App {
         };
         let view = output.texture.create_view(&wgpu::TextureViewDescriptor::default());
 
-        let cam_uniform = CameraUniforms {
+        let cam = CameraUniforms {
             center: self.cam_center,
             viewport: vp,
             zoom: self.cam_zoom,
             world_size: WORLD_SIZE,
             dish_radius: DISH_RADIUS,
             time: gpu.sim.params.time,
-            lens_mode: self.lens_mode,
+            view_mode: self.view_mode,
             fluid_res: FLUID_RES,
             selected_cell: self.selected_cell.unwrap_or(INVALID_ID),
-            selected_lineage: self.selected_data.map(|c| c.lineage_id).unwrap_or(INVALID_ID),
-            show_fluid_overlay: 1.0,
-            optical_contrast: self.optical_contrast,
+            o2_gradient_mode: gpu.sim.params.o2_gradient_mode,
+            dish_oxygen: gpu.sim.params.dish_oxygen,
+            contrast: self.contrast,
             brush_active: if self.right_dragging { 1.0 } else { 0.0 },
             _pad0: 0.0,
-            brush_pos_rad: [
-                brush_world[0],
-                brush_world[1],
-                self.brush_radius,
-                gpu.sim.params.lamp_angle,
-            ],
+            brush_pos_rad: [brush_world[0], brush_world[1], self.brush_radius, 0.0],
         };
 
-        let mut encoder = gpu
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("frame_encoder"),
-            });
-
+        let mut encoder = gpu.device.create_command_encoder(&Default::default());
         gpu.renderer.render(
             &gpu.device,
             &mut encoder,
@@ -214,27 +191,27 @@ impl App {
             &view,
             gpu.config.width,
             gpu.config.height,
-            &cam_uniform,
+            &cam,
         );
 
         let raw_input = gpu.egui_state.take_egui_input(&gpu.window);
         let mut step_once = false;
-        let mut reset_request: Option<u32> = None;
-        let mut center_reset = false;
-        let mut locate_cluster = false;
-        let mut clear_selection = false;
+        let mut reset_cnt: Option<u32> = None;
+        let mut fit_dish = false;
+        let mut zoom_cluster = false;
+        let mut clear_sel = false;
 
         let full_output = gpu.egui_ctx.run(raw_input, |ctx| {
             let panel_frame = egui::Frame::window(&ctx.style())
-                .fill(egui::Color32::from_rgba_unmultiplied(16, 20, 24, 224))
+                .fill(egui::Color32::from_rgba_unmultiplied(16, 20, 24, 228))
                 .stroke(egui::Stroke::new(
                     1.0_f32,
-                    egui::Color32::from_rgba_unmultiplied(115, 135, 145, 100),
+                    egui::Color32::from_rgba_unmultiplied(120, 140, 150, 100),
                 ));
 
-            egui::Window::new("PRIMORDIAL  •  Sub-Cellular Life")
+            egui::Window::new("PRIMORDIAL  •  Red Blood Cell Lab")
                 .default_pos([14.0, 14.0])
-                .default_width(322.0)
+                .default_width(332.0)
                 .resizable(false)
                 .collapsible(true)
                 .open(&mut self.hud_open)
@@ -246,18 +223,15 @@ impl App {
                             format!("{:.0} FPS", self.fps_smooth),
                         );
                         ui.separator();
-                        let tps = if self.paused { 0.0 } else { self.fps_smooth * self.steps_per_frame as f32 };
-                        ui.label(format!("{:.0} ticks/s", tps));
-                        ui.separator();
                         ui.label(format!("Tick {}", gpu.sim.params.tick));
-                    });
-
-                    ui.add_space(4.0);
-                    ui.horizontal(|ui| {
+                        ui.separator();
                         let play_lbl = if self.paused { "▶ Play" } else { "⏸ Pause" };
                         if ui.button(play_lbl).clicked() { self.paused = !self.paused; }
                         if ui.button("Step").clicked() { self.paused = true; step_once = true; }
-                        for &spd in &[1u32, 2, 5, 12, 25] {
+                    });
+                    ui.horizontal(|ui| {
+                        ui.small("Speed:");
+                        for &spd in &[1u32, 2, 4, 8, 16] {
                             let sel = !self.paused && self.steps_per_frame == spd;
                             if ui.selectable_label(sel, format!("{spd}x")).clicked() {
                                 self.steps_per_frame = spd;
@@ -267,200 +241,165 @@ impl App {
                     });
 
                     ui.separator();
-                    let adh_pct = if self.stats.live_cells > 0 {
-                        (self.stats.adhered_cells as f32 / self.stats.live_cells as f32) * 100.0
-                    } else { 0.0 };
-
-                    egui::Grid::new("subcell_stats")
+                    egui::Grid::new("rbc_telemetry")
                         .num_columns(2)
                         .spacing([12.0, 2.0])
                         .show(ui, |ui| {
-                            ui.label("Soft-Body Cells");
+                            ui.label("Intact / Hemolyzed");
                             ui.strong(format!(
-                                "{}  ({} dividing • Gen {})",
-                                self.stats.live_cells, self.stats.dividing_cells, self.stats.max_generation
+                                "{} intact  |  {} burst",
+                                self.stats.intact_rbcs, self.stats.hemolyzed_rbcs
                             ));
                             ui.end_row();
 
-                            ui.label("Adhered Clusters");
+                            ui.label("Mean Hb O₂ Saturation");
                             ui.strong(format!(
-                                "{:.1}%  ({} cadherin bridges)",
-                                adh_pct, self.stats.total_adhesion_links
+                                "{:.1}%  (Sickled: {}, {} HbS rods)",
+                                self.stats.mean_o2_pct, self.stats.sickled_rbcs, self.stats.polymerized_hb
                             ));
                             ui.end_row();
 
-                            ui.label("Exact Dish Carbon");
+                            ui.label("Rouleaux / Integrity");
                             ui.strong(format!(
-                                "{}  (+{} births / -{} lyses)",
-                                self.stats.total_carbon, self.stats.births, self.stats.deaths
+                                "{} stacked  |  {:.0}% intact (+{:.2}%)",
+                                self.stats.rouleaux_rbcs, self.stats.mean_integrity_pct, self.stats.mean_stretch_pct * 0.1
+                            ));
+                            ui.end_row();
+
+                            ui.label("Crowded Molecules");
+                            ui.small(format!(
+                                "{} Hb ({} spilled) • {} ATP • {} Plt",
+                                self.stats.total_hb, self.stats.spilled_hb, self.stats.total_atp, self.stats.total_platelets
                             ));
                             ui.end_row();
                         });
 
-                    // Real Physical Sub-Cellular Matter Breakdown (Zero Hardcoded Cell Classes!)
-                    ui.add_space(4.0);
-                    ui.small("Physical Carbon Allocation (Membranes + Machinery + Water):");
-                    let tot_c = self.stats.total_carbon.max(1) as f32;
-                    let (crect, _) = ui.allocate_exact_size(
-                        egui::vec2(ui.available_width(), 9.0),
-                        egui::Sense::hover(),
-                    );
-                    let cp = ui.painter();
-                    let cw = crect.width();
-                    let mut cx = crect.min.x;
-                    for (cnt, col) in [
-                        (self.stats.total_membrane_beads, egui::Color32::from_rgb(185, 195, 192)),
-                        (self.stats.count_pigment, egui::Color32::from_rgb(82, 155, 72)),
-                        (self.stats.count_enzyme, egui::Color32::from_rgb(205, 148, 65)),
-                        (self.stats.count_fiber, egui::Color32::from_rgb(195, 118, 120)),
-                        (self.stats.count_dna, egui::Color32::from_rgb(122, 148, 198)),
-                        (self.stats.count_organic, egui::Color32::from_rgb(155, 118, 68)),
-                        (self.stats.count_monomer, egui::Color32::from_rgb(98, 142, 165)),
-                    ] {
-                        let sw = (cnt as f32 / tot_c) * cw;
-                        cp.rect_filled(
-                            egui::Rect::from_min_size(egui::pos2(cx, crect.min.y), egui::vec2(sw, crect.height())),
-                            0.0,
-                            col,
-                        );
-                        cx += sw;
-                    }
-                    ui.small(format!(
-                        "Lipids {} • Pig {} • Enz {} • Fib {} • DNA {} • ATP {}",
-                        self.stats.total_membrane_beads,
-                        self.stats.count_pigment,
-                        self.stats.count_enzyme,
-                        self.stats.count_fiber,
-                        self.stats.count_dna,
-                        self.stats.count_atp,
-                    ));
-                    ui.small(format!(
-                        "Monomers {} • Organic Debris {} ({} free in water)",
-                        self.stats.count_monomer,
-                        self.stats.count_organic,
-                        self.stats.free_water_particles,
-                    ));
-                    ui.small(format!(
-                        "Evolved Mean DNA: Pig {:.0}% • Enz {:.0}% • Fib {:.0}% • Adh {:.0}%",
-                        self.stats.avg_expr_pigment * 100.0,
-                        self.stats.avg_expr_enzyme * 100.0,
-                        self.stats.avg_expr_fiber * 100.0,
-                        self.stats.avg_adhesion * 100.0,
-                    ));
-
                     ui.separator();
                     ui.horizontal(|ui| {
-                        if ui.button("🔬 Zoom Cluster").clicked() { locate_cluster = true; }
-                        if ui.button("Fit Full Dish").clicked() { center_reset = true; }
+                        if ui.button("Fit Full Dish").clicked() { fit_dish = true; }
+                        if ui.button("Zoom Into RBCs").clicked() { zoom_cluster = true; }
                     });
 
                     ui.separator();
-                    ui.label("Optical Microscope Lens (keys 1–4)");
+                    ui.label("View Mode (keys 1–3)");
                     ui.horizontal(|ui| {
                         for (id, name) in [
-                            (0u32, "DIC"),
-                            (1, "Darkfield"),
-                            (2, "Phase"),
-                            (3, "Fluid"),
+                            (0u32, "1: Physical Blood"),
+                            (1, "2: Molecular Cutaway"),
+                            (2, "3: Fluid & O₂"),
                         ] {
-                            if ui.selectable_label(self.lens_mode == id, name).clicked() {
-                                self.lens_mode = id;
+                            if ui.selectable_label(self.view_mode == id, name).clicked() {
+                                self.view_mode = id;
                             }
                         }
                     });
-                    ui.add(egui::Slider::new(&mut self.optical_contrast, 0.4..=1.8).text("Optical Relief"));
 
                     ui.separator();
-                    ui.collapsing("Environment & Physics (Sealed Dish)", |ui| {
-                        ui.add(egui::Slider::new(&mut gpu.sim.params.light_intensity, 0.0..=2.2).text("Lamp Brightness"));
-                        ui.add(egui::Slider::new(&mut gpu.sim.params.lamp_angle, -std::f32::consts::PI..=std::f32::consts::PI).text("Lamp Angle"));
-                        let mut dn = gpu.sim.params.day_night_cycle != 0;
-                        if ui.checkbox(&mut dn, "Day / Night Cycle").changed() {
-                            gpu.sim.params.day_night_cycle = u32::from(dn);
+                    ui.strong("Physiology & Perturbation Experiments");
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.button("Healthy").clicked() {
+                            gpu.sim.params.tonicity = 1.0;
+                            gpu.sim.params.dish_oxygen = 0.88;
+                            gpu.sim.params.sickle_mutation = 0.0;
+                            gpu.sim.params.spectrin_scale = 1.0;
+                            gpu.sim.params.fibrinogen = 0.85;
+                            gpu.sim.params.swirl_speed = 10.5;
+                            gpu.sim.params.o2_gradient_mode = 0;
+                            gpu.sim.params.atp_supply = 1.0;
                         }
-                        ui.add(egui::Slider::new(&mut gpu.sim.params.mutation_scale, 0.0..=3.0).text("Mutation Rate"));
-                        ui.add(egui::Slider::new(&mut gpu.sim.params.adhesion_scale, 0.0..=2.0).text("Cadherin Adhesion"));
-                        ui.add(egui::Slider::new(&mut gpu.sim.params.fluid_drag, 2.0..=9.0).text("Fluid Viscosity"));
+                        if ui.button("Hypotonic Burst").clicked() {
+                            gpu.sim.params.tonicity = 0.58;
+                        }
+                        if ui.button("Hypertonic Crenate").clicked() {
+                            gpu.sim.params.tonicity = 1.48;
+                        }
+                        if ui.button("Sickle Crisis").clicked() {
+                            gpu.sim.params.sickle_mutation = 1.0;
+                            gpu.sim.params.dish_oxygen = 0.22;
+                            gpu.sim.params.o2_gradient_mode = 1;
+                            gpu.sim.params.tonicity = 1.0;
+                        }
+                        if ui.button("Rouleaux").clicked() {
+                            gpu.sim.params.fibrinogen = 1.85;
+                            gpu.sim.params.swirl_speed = 2.5;
+                            gpu.sim.params.tonicity = 1.0;
+                        }
                     });
 
-                    ui.collapsing("Micro-Pipette (Right-Drag)", |ui| {
-                        ui.horizontal(|ui| {
-                            for (id, name) in [
-                                (1u32, "Stir"),
-                                (2, "Drop Org"),
-                                (3, "Drop Mon"),
-                                (4, "Lamp"),
-                            ] {
-                                if ui.selectable_label(self.brush_mode == id, name).clicked() {
-                                    self.brush_mode = id;
-                                }
-                            }
-                        });
-                        ui.add(egui::Slider::new(&mut self.brush_radius, 25.0..=220.0).text("Tool Radius"));
-                    });
+                    ui.add(egui::Slider::new(&mut gpu.sim.params.swirl_speed, 0.0..=26.0).text("Dish Swirl Current"));
+                    ui.add(egui::Slider::new(&mut gpu.sim.params.tonicity, 0.52..=1.60).text("Osmolarity (1.0=Iso)"));
+                    ui.add(egui::Slider::new(&mut gpu.sim.params.dish_oxygen, 0.04..=1.0).text("Dissolved O₂"));
+                    let mut grad_on = gpu.sim.params.o2_gradient_mode != 0;
+                    if ui.checkbox(&mut grad_on, "Spatial O₂ Gradient (Oxy Rim -> Hypoxic Core)").changed() {
+                        gpu.sim.params.o2_gradient_mode = u32::from(grad_on);
+                    }
+                    ui.add(egui::Slider::new(&mut gpu.sim.params.sickle_mutation, 0.0..=1.0).text("HbS Sickle Gene"));
+                    ui.add(egui::Slider::new(&mut gpu.sim.params.spectrin_scale, 0.25..=2.4).text("Spectrin Stiffness"));
+                    ui.add(egui::Slider::new(&mut gpu.sim.params.fibrinogen, 0.0..=2.0).text("Fibrinogen (Rouleaux)"));
+                    ui.add(egui::Slider::new(&mut gpu.sim.params.atp_supply, 0.05..=1.8).text("Glucose / ATP"));
+                    ui.add(egui::Slider::new(&mut gpu.sim.params.brownian_temp, 0.0..=2.0).text("Brownian Chaos"));
 
                     ui.separator();
                     ui.horizontal(|ui| {
-                        if ui.button("Re-seed 140").clicked() { reset_request = Some(140); }
-                        if ui.button("Re-seed 240").clicked() { reset_request = Some(240); }
+                        ui.small("Right-Drag:");
+                        for (id, name) in [(1u32, "Stir"), (2, "O₂ Sink"), (3, "Shear Poke")] {
+                            if ui.selectable_label(self.brush_mode == id, name).clicked() {
+                                self.brush_mode = id;
+                            }
+                        }
                     });
-                    ui.small("Drag: pan • Scroll: zoom • Click: inspect real internal machinery");
+                    ui.horizontal(|ui| {
+                        if ui.button("Reset 240 RBCs").clicked() { reset_cnt = Some(240); }
+                        if ui.button("Reset 340 RBCs").clicked() { reset_cnt = Some(340); }
+                        if ui.button("Reset 440 RBCs").clicked() { reset_cnt = Some(440); }
+                    });
+                    ui.small("Drag: pan • Scroll: full dish <-> Hb molecules • Click: inspect RBC");
                 });
 
-            // Real Physical Sub-Cellular Inspector (Clicked Cell)
-            if let (Some(sel_id), Some(cell)) = (self.selected_cell, self.selected_data) {
-                let status = if cell.alive == 2 {
-                    format!("Dividing ({:.0}%)", cell.pinch_t * 100.0)
+            if let (Some(sel_id), Some(c)) = (self.selected_cell, self.selected_data) {
+                let state_str = if c.alive == 2 {
+                    "HEMOLYZED (Ghost Membrane)"
+                } else if c.physio[3] > 0.25 {
+                    "SICKLING (Deoxy-HbS Fibers)"
+                } else if c.geom[2] > 0.25 {
+                    "CRENATED (Echinocyte)"
+                } else if c.area > c.geom[1] * 1.10 {
+                    "SWOLLEN (Hypotonic Stress)"
                 } else {
-                    format!("Integrity {:.0}%", cell.integrity * 100.0)
+                    "Healthy Discocyte"
                 };
-                egui::Window::new(format!("Cell #{sel_id}  •  Gen {} ({status})", cell.generation))
+
+                egui::Window::new(format!("Erythrocyte #{sel_id}  •  {state_str}"))
                     .anchor(egui::Align2::RIGHT_BOTTOM, [-14.0, -14.0])
-                    .default_width(308.0)
+                    .default_width(310.0)
                     .resizable(false)
                     .frame(panel_frame)
                     .show(ctx, |ui| {
                         ui.horizontal(|ui| {
-                            ui.checkbox(&mut self.follow_selected, "Follow");
-                            if ui.button("Zoom In").clicked() {
-                                self.cam_center = cell.centroid;
-                                self.cam_zoom = self.cam_zoom.max(8.5);
+                            ui.checkbox(&mut self.follow_selected, "Follow in Current");
+                            if ui.button("Zoom Close").clicked() {
+                                self.cam_center = c.centroid;
+                                self.cam_zoom = self.cam_zoom.max(7.5);
                             }
-                            if ui.button("Close").clicked() { clear_selection = true; }
+                            if ui.button("Close").clicked() { clear_sel = true; }
                         });
-
                         ui.separator();
-                        ui.strong("Real Physical Inventory Inside Membrane");
+                        ui.strong("Real Physical Cell Construction");
                         ui.small(format!(
-                            "Lipid Membrane: {} beads  |  Area: {:.0}  |  Adhered: {} sites",
-                            cell.ring_n, cell.area, cell.counts_b[3]
+                            "Lipid-Spectrin Wall: {} nodes  |  Stretch: {:.1}%  |  Integrity: {:.0}%",
+                            c.ring_n, (c.physio[2] - 1.0).max(0.0) * 100.0, c.integrity * 100.0
                         ));
                         ui.small(format!(
-                            "DNA Strand: {} beads  |  Pigment: {}  |  Enzymes: {}  |  Fibers: {}",
-                            cell.counts_a[3], cell.counts_a[0], cell.counts_a[1], cell.counts_a[2]
+                            "Packed Interior: {} Hemoglobin ({} HbS rods) • {} Spectrin • {} ATP",
+                            c.inv[0], c.inv[3], c.inv[1], c.inv[2]
                         ));
                         ui.small(format!(
-                            "ATP Packets: {}  |  Monomers: {}  |  Engulfed Organics: {}",
-                            cell.counts_b[0], cell.counts_b[1], cell.counts_b[2]
-                        ));
-
-                        ui.separator();
-                        ui.strong("Continuous Evolved DNA Profile");
-                        let es = (cell.dna_expr[0] + cell.dna_expr[1] + cell.dna_expr[2] + cell.dna_expr[3]).max(0.001);
-                        ui.small(format!(
-                            "Synthesis -> Pigment {:.0}% • Enzyme {:.0}% • Fiber {:.0}% • Pores {:.0}%",
-                            cell.dna_expr[0] / es * 100.0,
-                            cell.dna_expr[1] / es * 100.0,
-                            cell.dna_expr[2] / es * 100.0,
-                            cell.dna_expr[3] / es * 100.0,
+                            "Bound O₂: {:.1}%  |  ATP Energy: {:.0}%  |  Rouleaux Links: {}",
+                            c.physio[0] * 100.0, c.physio[1] * 100.0, c.rouleaux_links
                         ));
                         ui.small(format!(
-                            "Mechanics -> Adhesion {:.2} • Stiff {:.2} • Turgor {:.2} • Split@{}v",
-                            cell.dna_mech[0], cell.dna_mech[1], cell.dna_mech[2], cell.dna_mech[3] as u32
-                        ));
-                        ui.small(format!(
-                            "Chemotaxis {:.2} (-org/+light) • Gap Share {:.0}% • DiffShift {:+.2}",
-                            cell.dna_behav[0], cell.dna_behav[2] * 100.0, cell.dna_behav[1]
+                            "Osmotic Area: {:.0} / {:.0} target  |  Eccentricity: {:.2}",
+                            c.area, c.target_area, c.shape[2]
                         ));
                     });
             }
@@ -480,14 +419,11 @@ impl App {
 
         {
             let rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("egui_render_pass"),
+                label: Some("egui_pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: &view,
                     resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Load,
-                        store: wgpu::StoreOp::Store,
-                    },
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
                 })],
                 depth_stencil_attachment: None,
                 timestamp_writes: None,
@@ -503,33 +439,25 @@ impl App {
         gpu.queue.submit(Some(encoder.finish()));
         output.present();
 
-        if step_once {
-            gpu.sim.step_batch(&gpu.device, &gpu.queue, 1);
-        }
-        if locate_cluster {
-            if let Some((pos, _, _)) = gpu.sim.find_featured_cluster(&gpu.device, &gpu.queue) {
-                self.cam_center = pos;
-                self.cam_zoom = self.cam_zoom.max(6.5);
-                if let Some((idx, c)) = gpu.sim.pick_cell_at(&gpu.device, &gpu.queue, pos[0], pos[1]) {
-                    self.selected_cell = Some(idx);
-                    self.selected_data = Some(c);
-                    self.follow_selected = false;
-                }
-            }
-        }
-        if let Some(cnt) = reset_request {
+        if step_once { gpu.sim.step_batch(&gpu.device, &gpu.queue, 1); }
+        if let Some(cnt) = reset_cnt {
             self.seed = self.seed.wrapping_add(1);
             gpu.sim.reset(&gpu.device, &gpu.queue, cnt, self.seed);
             self.selected_cell = None;
             self.selected_data = None;
             self.follow_selected = false;
         }
-        if center_reset {
+        if fit_dish {
             self.cam_center = DISH_CENTER;
             self.cam_zoom = fit_dish_zoom(vp);
             self.follow_selected = false;
         }
-        if clear_selection {
+        if zoom_cluster {
+            self.cam_center = gpu.sim.find_featured_rbc_cluster(&gpu.device, &gpu.queue);
+            self.cam_zoom = self.cam_zoom.max(6.2);
+            self.follow_selected = false;
+        }
+        if clear_sel {
             self.selected_cell = None;
             self.selected_data = None;
             self.follow_selected = false;
@@ -542,7 +470,7 @@ impl ApplicationHandler for App {
         if self.gpu.is_some() { return; }
 
         let attrs = Window::default_attributes()
-            .with_title("Primordial — Sub-Cellular Soft-Body Life")
+            .with_title("Primordial — Real Soft-Body Red Blood Cell Petri Dish")
             .with_inner_size(LogicalSize::new(1440.0, 900.0));
         let window = Arc::new(event_loop.create_window(attrs).expect("create window"));
 
@@ -556,7 +484,7 @@ impl ApplicationHandler for App {
             compatible_surface: Some(&surface),
             force_fallback_adapter: false,
         }))
-        .expect("No high-performance GPU adapter found");
+        .expect("No GPU adapter found");
 
         let mut limits = wgpu::Limits::default();
         limits.max_storage_buffers_per_shader_stage =
@@ -595,17 +523,11 @@ impl ApplicationHandler for App {
         };
         surface.configure(&device, &config);
 
-        let sim = Simulation::new(&device, &queue, self.initial_cells, self.seed);
-        let renderer = MicroscopeRenderer::new(&device, &sim, format, config.width, config.height);
+        let sim = Simulation::new(&device, &queue, self.rbc_count, self.seed);
+        let renderer = BloodRenderer::new(&device, &sim, format, config.width, config.height);
 
-        // Start framed on a rich live cluster at 4.5x zoom so you immediately see flexing membranes & internal machinery!
-        if let Some((pos, _, _)) = sim.find_featured_cluster(&device, &queue) {
-            self.cam_center = pos;
-            self.cam_zoom = 4.5;
-        } else {
-            self.cam_center = DISH_CENTER;
-            self.cam_zoom = fit_dish_zoom([size.width.max(1) as f32, size.height.max(1) as f32]);
-        }
+        self.cam_center = DISH_CENTER;
+        self.cam_zoom = fit_dish_zoom([size.width.max(1) as f32, size.height.max(1) as f32]);
 
         let egui_ctx = egui::Context::default();
         let egui_state = egui_winit::State::new(
@@ -682,9 +604,7 @@ impl ApplicationHandler for App {
                         }
                     }
                 }
-                MouseButton::Right => {
-                    self.right_dragging = state == ElementState::Pressed;
-                }
+                MouseButton::Right => self.right_dragging = state == ElementState::Pressed,
                 _ => {}
             },
             WindowEvent::MouseWheel { delta, .. } if !ui_wants_pointer => {
@@ -694,8 +614,7 @@ impl ApplicationHandler for App {
                 };
                 let vp = [gpu.config.width as f32, gpu.config.height as f32];
                 let before = screen_to_world(self.cam_center, self.cam_zoom, self.cursor_px, vp);
-                let factor = (1.14f32).powf(scroll);
-                self.cam_zoom = (self.cam_zoom * factor).clamp(0.16, 40.0);
+                self.cam_zoom = (self.cam_zoom * (1.14_f32).powf(scroll)).clamp(0.16, 42.0);
                 let dx = (self.cursor_px[0] - vp[0] * 0.5) / self.cam_zoom;
                 let dy = (self.cursor_px[1] - vp[1] * 0.5) / self.cam_zoom;
                 self.cam_center[0] = (before[0] - dx)
@@ -709,10 +628,9 @@ impl ApplicationHandler for App {
                 if let PhysicalKey::Code(code) = event.physical_key {
                     match code {
                         KeyCode::Space => self.paused = !self.paused,
-                        KeyCode::Digit1 => self.lens_mode = 0,
-                        KeyCode::Digit2 => self.lens_mode = 1,
-                        KeyCode::Digit3 => self.lens_mode = 2,
-                        KeyCode::Digit4 => self.lens_mode = 3,
+                        KeyCode::Digit1 => self.view_mode = 0,
+                        KeyCode::Digit2 => self.view_mode = 1,
+                        KeyCode::Digit3 => self.view_mode = 2,
                         KeyCode::KeyH => self.hud_open = !self.hud_open,
                         _ => {}
                     }

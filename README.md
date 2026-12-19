@@ -1,38 +1,31 @@
 # Primordial
 
-A GPU-accelerated 2D **bottom-up sub-cellular soft-body life simulation** inside a **sealed circular borosilicate glass Petri dish**, rendered with pure-geometry **DIC (Differential Interference Contrast)**, **Real Darkfield**, and **Phase-Contrast** microscopy optics in **Rust + `wgpu`**.
+A GPU-accelerated, first-principles **Red Blood Cell (Erythrocyte) Biophysics Simulation** inside a **sealed circular borosilicate glass Petri dish** (`Rust + wgpu + egui`).
 
-![Real Darkfield Sub-Cellular Microscopy Close-up](docs/darkfield.png)
+![Full Circular Glass Petri Dish — 420 Soft-Body Red Blood Cells](docs/macro.png)
 
-![DIC Brightfield Sub-Cellular Microscopy Close-up](docs/closeup.png)
+![Crowded Red Blood Cell Interiors & Rouleaux Flattening (Physical Blood View)](docs/closeup.png)
 
-![Full Sealed Borosilicate Glass Petri Dish (Macro DIC)](docs/macro.png)
+![Molecular Cutaway — Lipid-Spectrin Cortex, Packed Hemoglobin & ATP Chaos](docs/darkfield.png)
 
-**Zero hardcoded cell types. Zero fake painted shader textures.** Every cell is an actual **deformable elastic lipid-bilayer membrane ring** (`16–48` physically linked vertices with osmotic turgor pressure, bending stiffness, and vertex-to-edge soft contact) enclosing **tens of thousands of real physically simulated sub-cellular parts** — coiled DNA chromatin strands, light-harvesting pigment complexes, digestive enzyme vesicles, tethered actin-myosin contractile fibers, drifting ATP energy packets, and free environmental molecules coupled to a live **2D incompressible GPU micro-fluid field**.
+Every Red Blood Cell is physically constructed from real cellular components — an **inextensible 36-node PBD lipid bilayer**, a **cortical spectrin–actin elastic meshwork**, and a **wall-to-wall ~330 mg/mL macromolecularly crowded interior** of ~107 colliding hemoglobin tetramers + glycolytic ATP packets — swirling inside a **`256×256` incompressible 2D GPU circular fluid current**.
 
-## Performance & Conservation (RTX 4070 Laptop GPU, Vulkan)
+*(The earlier bottom-up protocell evolution engine is preserved on branch `archive/protocells`.)*
 
-- **4,000-tick closed-dish run (`49,152` membrane vertex capacity + `65,536` sub-cellular particles + `256×256` 7-iteration incompressible Stokes fluid):** `0.429 ms/tick` (**2,332 ticks/sec**)
-- **Exact integer carbon conservation:** **`+0` (`0.00%`) drift** across 4,000 ticks (`37,174 → 37,174` total carbon atoms across 183 physical divisions and 28 membrane lyses)
-- **Emergent multicellularity:** `415` soft-body cells (`68.9%` adhered into flexing multicellular clusters docked by physical cadherin bridges sharing real ATP & monomer packets)
+## Performance (RTX 4070 Laptop GPU, Vulkan)
 
-## Architecture (Sub-Cellular Soft-Body Physics & Pure-Geometry Optics)
+- **420 real deformable PBD Red Blood Cells (`15,120` membrane nodes) + `65,536` physically colliding molecules (`44,940` hemoglobin tetramers, `5,040` spectrin junctions, `5,880` ATP, `240` platelets, `9,436` plasma molecules) + `256×256` incompressible circular fluid solver:** `0.381 ms/tick` (**2,624 ticks/sec**)
 
-- **Deformable Lipid-Bilayer Soft Bodies (No Rigid Circles):**
-  - Each cell's membrane is a closed polygon of physically simulated lipid beads driven by Hookean edge springs, 3-point bending stiffness, exact shoelace-area osmotic turgor pressure, intra-cell self-avoidance, and exact vertex-to-neighbor-edge contact flattening.
-  - Rendered via mitered smooth **Catmull-Rom cubic spline** ribbons with active transporter pores and physical intercellular cadherin cross-bridges.
-- **100% Real Simulated Internal Machinery (No Fake Shader Textures):**
-  - **DNA Chromatin Strands (`KIND_DNA`):** Flexible linked polymer chains floating inside each cell that duplicate and separate to opposite poles during mitosis.
-  - **Light-Harvesting Complexes (`KIND_PIGMENT`):** Translucent olive thylakoid granules that absorb condenser light and physically emit **ATP packets** right at their position.
-  - **Catabolic Enzyme Vesicles (`KIND_ENZYME`):** Warm amber vesicles that physically collide with engulfed **Organic Debris** and digest it into reusable **Carbon Monomers** + **ATP**.
-  - **Cytoskeletal Actin-Myosin Fibers (`KIND_FIBER`):** Tethered directly to inner membrane vertices; consume drifting **ATP packets** to pull/push the flexing membrane, creating real pseudopods, crawling, and fluid wakes.
-  - **ATP Packets (`KIND_ATP`):** Real mobile energy carriers diffusing through cytoplasm, powering biosynthesis/fibers/membrane repair, and physically crossing docked cadherin gap-junctions into neighbor cells.
-- **Physical Growth, Cytokinesis & Lysis (Exact 1-for-1 Carbon Accounting):**
-  - Absorbed `MONOMER` + `ATP` either inserts a brand-new lipid bead onto the longest membrane edge or synthesizes a new organelle in-place according to continuous evolving DNA expression weights.
-  - At division size, a real contractile cleavage furrow pinches opposite membrane vertices (following Hertwig's rule perpendicular to the long axis) until the ring splits cleanly into two closed daughter rings with zero bead loss.
-  - Starved cells rupture (`lysis`), releasing every membrane bead and internal organelle back into the Petri dish water as real drifting **Organic Debris** clouds.
-- **4 Pure-Geometry Optical Lenses (`1–4`):**
-  - `1: DIC Brightfield` · `2: Real Optical Darkfield` · `3: Phase-Contrast` · `4: 2D Micro-Fluid Currents & Vorticity`
+## First-Principles RBC Construction & Live Perturbation Lab
+
+- **Inextensible Lipid Bilayer + Spectrin–Actin Cortex:** 6-iteration GPU Position-Based Dynamics (PBD) enforces inextensible membrane perimeter and incompressible osmotic volume, coupled with ATP-powered cortical spectrin flickering and exact non-circular edge contact flattening.
+- **True Macromolecular Crowding (~35–40% Volume Fraction):** ~107 real hemoglobin tetramers per cell constantly collide and undergo hindered Brownian motion inside the flexing membrane (`256×256` GPU spatial hash) — zero hollow empty-water interiors.
+- **Cooperative Hill-Curve Oxygen Binding ($n_H = 2.8$):** Every hemoglobin molecule binds/releases dissolved $\text{O}_2$, shifting smoothly from bright arterial scarlet (oxy-Hb) to deep venous burgundy-plum (deoxy-Hb).
+- **Live Physiological & Pathological Experiments:**
+  - **Circular Petri Dish Current (`0–26`):** Laminar annular swirl moves cells, flexes membranes in shear, and peels apart stacks.
+  - **Osmolarity / Tonicity (`0.52–1.60`):** Hypotonic plasma swells RBCs taut until **real mechanical/osmotic hemolysis** ruptures the lipid wall and spills ~107 hemoglobin molecules into the Petri dish; hypertonic plasma shrinks & **crenates** cells into echinocytes.
+  - **Emergent HbS Sickle-Cell Polymerization:** Enable `HbS Sickle Gene` + lower $\text{O}_2$ (or toggle the Spatial $\text{O}_2$ Gradient) to watch deoxygenated hemoglobin physically polymerize into rigid intracellular rods that warp soft round RBCs into rigid sickles from the inside out — and un-sickle when carried back into oxygenated plasma!
+  - **Fibrinogen / Rouleaux Stacking & Spectrin Stiffness:** Watch cells dock into flexing flat-walled Rouleaux chains in slow currents or test membrane fragility.
 
 ## Running
 
@@ -41,17 +34,10 @@ cargo run --release
 ```
 
 ### Controls
-- **Left-Mouse Drag:** Pan microscope slide
-- **Scroll Wheel:** Full zoom (entire sealed circular Petri dish down to individual ATP sparks & actin tethers)
-- **Click Cell:** Inspect its live physical sub-cellular inventory & continuous evolved DNA profile
-- **Right-Mouse Drag:** Micro-Pipette (*Stir Fluid*, *Drop Organics*, *Drop Monomers*, *Lamp Spotlight*)
-- **1–4:** Switch Optical Lens · **Space:** Pause/Play · **H:** Toggle HUD
-
-### Headless GPU Benchmark & Optical Capture
-
-```bash
-cargo run --release -- --bench 4000 --initial 260 --screenshot docs/macro.png --closeup docs/closeup.png --darkfield docs/darkfield.png
-```
+- **Left-Mouse Drag:** Pan · **Scroll Wheel:** Full zoom (entire circular Petri dish down to individual colliding hemoglobin molecules)
+- **Click RBC:** Follow & inspect its real live physical state (Hb count, O₂ saturation, HbS rods, ATP, stretch, osmotic area, integrity)
+- **Right-Mouse Drag:** Micro-Pipette (*Stir Vortex*, *Hypoxic O₂ Sink*, *Shear Poke*)
+- **1–3:** Switch View (*Physical Blood*, *Molecular Cutaway*, *Fluid & O₂ Field*) · **Space:** Pause/Play · **H:** Toggle HUD
 
 ## License
 

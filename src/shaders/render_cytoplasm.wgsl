@@ -1,8 +1,6 @@
-// Pass 1: Concave-Safe Exact Polygon-SDF Soft-Body Cytoplasm & Directional Fresnel Lipid Bilayer.
-// Draws 1 tight AABB quad per live cell (6 vertices x MAX_CELLS) and evaluates exact distance
-// to the cell's real flexing lipid membrane polygon in fragment shader:
-// - 100% immune to concave crescent/pseudopod/cytokinesis triangle folding!
-// - Renders smooth 3D liquid-lens cytoplasmic gel + grazing-angle Fresnel lipid bilayer refraction!
+// Pass 1: Crisp, Direct Chaikin C1-Smoothed Deformable Red Blood Cell Bodies & Lipid Bilayer Walls.
+// ZERO fake microscope blur LARP! Renders the exact flexing 36-vertex lipid-spectrin polygon
+// with physiological biconcave central-pallor profile & real oxy/deoxy hemoglobin coloration.
 
 struct CameraUniforms {
     center: vec2<f32>,
@@ -11,19 +9,19 @@ struct CameraUniforms {
     world_size: f32,
     dish_radius: f32,
     time: f32,
-    lens_mode: u32,
+    view_mode: u32,
     fluid_res: u32,
     selected_cell: u32,
-    selected_lineage: u32,
-    show_fluid_overlay: f32,
-    optical_contrast: f32,
+    o2_gradient_mode: u32,
+    dish_oxygen: f32,
+    contrast: f32,
     brush_active: f32,
     _pad0: f32,
     brush_pos_rad: vec4<f32>,
 }
 
 @group(0) @binding(0) var<uniform> cam: CameraUniforms;
-@group(0) @binding(1) var<storage, read> cells: array<Cell>;
+@group(0) @binding(1) var<storage, read> cells: array<RbcCell>;
 @group(0) @binding(2) var<storage, read> verts: array<MembraneVert>;
 
 struct VsOut {
@@ -50,11 +48,10 @@ fn vs_main(
 
     if (cid >= MAX_CELLS) { return out; }
     let c = cells[cid];
-    if (c.alive != 1u && c.alive != 2u) { return out; }
-    let n = clamp(c.ring_n, 8u, MAX_VERTS);
+    if (c.alive == 0u) { return out; }
+    let n = clamp(c.ring_n, 12u, MAX_VERTS);
     let base_v = cid * MAX_VERTS;
 
-    // Exact tight world AABB around this cell's flexing membrane polygon
     var bmin = vec2<f32>(1e9, 1e9);
     var bmax = vec2<f32>(-1e9, -1e9);
     for (var k = 0u; k < n; k = k + 1u) {
@@ -63,11 +60,10 @@ fn vs_main(
         bmax = max(bmax, vp);
     }
 
-    // Frustum cull off-screen cells cleanly
     let half_vw = (cam.viewport * 0.5) / max(cam.zoom, 0.05);
     let view_min = cam.center - half_vw;
     let view_max = cam.center + half_vw;
-    let pad = max(2.2, 4.5 / max(cam.zoom, 0.2));
+    let pad = max(1.8, 3.5 / max(cam.zoom, 0.2));
     bmin -= vec2<f32>(pad);
     bmax += vec2<f32>(pad);
     if (bmax.x < view_min.x || bmin.x > view_max.x || bmax.y < view_min.y || bmin.y > view_max.y) {
@@ -87,8 +83,8 @@ fn vs_main(
 }
 
 struct FsOut {
-    @location(0) optical: vec4<f32>,
-    @location(1) albedo: vec4<f32>,
+    @location(0) geom_buf: vec4<f32>, // r = thickness/relief, g = membrane rim, b = ghost/select, a = occupancy
+    @location(1) color_buf: vec4<f32>, // premultiplied rgb + weight
 }
 
 @fragment
@@ -96,15 +92,14 @@ fn fs_main(in: VsOut) -> FsOut {
     let cid = in.cell_id;
     if (cid >= MAX_CELLS) { discard; }
     let c = cells[cid];
-    let n = clamp(c.ring_n, 8u, MAX_VERTS);
+    let n = clamp(c.ring_n, 12u, MAX_VERTS);
     let base_v = cid * MAX_VERTS;
     let p = in.world_pos;
 
-    // Exact ray-casting inside test + exact distance on Chaikin C1-smoothed lipid membrane (ZERO polygonal facets!)
+    // Exact Chaikin C1-smoothed polygon inside test & distance to flexing lipid membrane!
     var inside = false;
     var min_d2 = 1e9;
     var best_n = vec2<f32>(1.0, 0.0);
-    var best_pore = 0.0;
 
     for (var k = 0u; k < n; k = k + 1u) {
         let kn = (k + 1u) % n;
@@ -113,7 +108,6 @@ fn fs_main(in: VsOut) -> FsOut {
         let v1 = verts[base_v + kn];
         let v2 = verts[base_v + kn2];
 
-        // 1-level Chaikin corner-cutting: turns every straight segment into 2 silky curved segments!
         let c0 = mix(v0.pos, v1.pos, 0.25);
         let c1 = mix(v0.pos, v1.pos, 0.75);
         let c2 = mix(v1.pos, v2.pos, 0.25);
@@ -121,7 +115,6 @@ fn fs_main(in: VsOut) -> FsOut {
         let n1 = normalize(mix(v0.normal, v1.normal, 0.75) + vec2<f32>(1e-4, 0.0));
         let n2 = normalize(mix(v1.normal, v2.normal, 0.25) + vec2<f32>(1e-4, 0.0));
 
-        // Sub-segment A: c0 -> c1
         if (((c0.y > p.y) != (c1.y > p.y)) &&
             (p.x < (c1.x - c0.x) * (p.y - c0.y) / ((c1.y - c0.y) + 1e-6) + c0.x)) {
             inside = !inside;
@@ -134,10 +127,8 @@ fn fs_main(in: VsOut) -> FsOut {
         if (d02 < min_d2) {
             min_d2 = d02;
             best_n = normalize(mix(n0, n1, t0) + vec2<f32>(1e-4, 0.0));
-            best_pore = select(0.0, 1.0, v0.pore_flag >= 0.5 && t0 < 0.35);
         }
 
-        // Sub-segment B: c1 -> c2 (smoothly rounds the corner at v1!)
         if (((c1.y > p.y) != (c2.y > p.y)) &&
             (p.x < (c2.x - c1.x) * (p.y - c1.y) / ((c2.y - c1.y) + 1e-6) + c1.x)) {
             inside = !inside;
@@ -150,74 +141,66 @@ fn fs_main(in: VsOut) -> FsOut {
         if (d12 < min_d2) {
             min_d2 = d12;
             best_n = normalize(mix(n1, n2, t1) + vec2<f32>(1e-4, 0.0));
-            best_pore = select(0.0, 1.0, v1.pore_flag >= 0.5 && t1 > 0.65);
         }
     }
 
     let dist = sqrt(min_d2);
-    let px_w = 1.0 / max(cam.zoom, 0.25);
-    let dof_blur = clamp(abs(c.z_depth - 0.5) * 1.85, 0.0, 1.0);
-    let rim_sigma = max(0.30, px_w * (1.22 + dof_blur * 0.75));
-    let outer_cut = rim_sigma * 2.8;
+    let px_w = 1.0 / max(cam.zoom, 0.2);
+    let rim_sigma = max(0.32, px_w * 1.15);
+    if (!inside && dist > rim_sigma * 2.5) { discard; }
 
-    if (!inside && dist > outer_cut) {
-        discard;
-    }
-
-    let eq_r = max(sqrt(c.area / PI), 4.0);
     let d_in = select(-dist, dist, inside);
-    // Smooth anti-aliased interior occupancy mask
-    let aa = max(0.18, px_w * 0.95);
+    let aa = max(0.16, px_w * 0.9);
     let body_mask = smoothstep(-aa, aa, d_in);
 
-    // Real 3D liquid-lens optical thickness dome computed from exact distance to flexing wall!
-    let depth_frac = clamp(max(d_in, 0.0) / max(eq_r * 0.78, 2.5), 0.0, 1.0);
-    let dome = pow(depth_frac, 0.52);
+    // If hemolyzed ghost membrane (alive == 2), draw only the faint ruptured lipid shell fading away!
+    if (c.alive == 2u) {
+        let ga = c.geom.w;
+        let mem_ring = exp(-pow(d_in / (rim_sigma * 1.15), 2.0)) * ga;
+        let ghost_col = vec3<f32>(0.78, 0.62, 0.62);
+        var out: FsOut;
+        out.geom_buf = vec4<f32>(mem_ring * 0.15, mem_ring * 0.45, ga * 0.5, mem_ring * 0.18);
+        out.color_buf = vec4<f32>(ghost_col * mem_ring * 0.35, mem_ring * 0.35);
+        return out;
+    }
 
-    // Subtle real cytosolic density driven strictly by actual internal physical particle load
-    let n_pig = f32(c.counts_a.x);
-    let n_enz = f32(c.counts_a.y);
-    let n_fib = f32(c.counts_a.z);
-    let n_tot = n_pig + n_enz + n_fib + f32(c.counts_a.w + c.counts_b.y + c.counts_b.z);
-    let cyto_richness = clamp(n_tot / max(f32(n) * 1.15, 10.0), 0.15, 1.0);
+    // Physiological Evans-Fung biconcave optical thickness profile (pale central pallor dimple, rich thick rim!)
+    // Smoothly vanishes into a plump sphere if hypotonically swollen (area > 1.08 * base_area)!
+    let eq_r = max(sqrt(c.area / PI), 4.0);
+    let rho = clamp(1.0 - max(d_in, 0.0) / eq_r, 0.0, 1.0);
+    let swell_t = clamp((c.area / max(c.geom.y, 80.0) - 1.02) * 3.2, 0.0, 1.0);
+    let evans_prof = sqrt(max(0.0, 1.0 - rho * rho * 0.92)) * (0.34 + 1.55 * rho * rho - 0.85 * rho * rho * rho * rho);
+    let sphere_prof = sqrt(max(0.0, 1.0 - rho * rho * 0.92));
+    let biconcave_h = mix(evans_prof, sphere_prof, swell_t);
 
-    // Subtle translucent cytosolic gel scatter (cortical rim + living colloidal gel interior -> NEVER empty black void!)
-    let cortical_gel = exp(-max(d_in, 0.0) / max(eq_r * 0.32, 1.8)) * body_mask;
-    let gel_scatter = body_mask * (0.14 + cyto_richness * 0.14) * (0.45 + 0.55 * dome) + cortical_gel * 0.11;
+    // Real Oxy-Hb (bright arterial scarlet) vs Deoxy-Hb (deep venous burgundy-plum) from actual internal Hb molecules!
+    let o2 = clamp(c.physio.x, 0.0, 1.0);
+    let oxy_col = vec3<f32>(0.84, 0.21, 0.18);
+    let deoxy_col = vec3<f32>(0.48, 0.11, 0.26);
+    let hb_base = mix(deoxy_col, oxy_col, o2);
+    // Central pallor: thinner dimple transmits lighter coral-pink; thick rim is richer crimson!
+    let body_col = mix(hb_base * 0.55 + vec3<f32>(0.45, 0.36, 0.34), hb_base, clamp(biconcave_h * 1.15, 0.15, 1.0));
 
-    // Directional grazing-angle Fresnel optical refraction on the lipid bilayer (NOT uniform MS-Paint white wireframe!)
-    let lamp_dir = vec2<f32>(cos(cam.brush_pos_rad.w), sin(cam.brush_pos_rad.w));
-    let grazing = 0.42 + 0.58 * pow(abs(dot(best_n, vec2<f32>(-lamp_dir.y, lamp_dir.x))), 0.85);
-    let lit_side = 0.72 + 0.28 * dot(best_n, lamp_dir);
-    let stiff = clamp(c.dna_mech.y, 0.15, 1.0);
+    // Crisp double-leaflet lipid bilayer wall
+    let mem_outer = exp(-pow(d_in / rim_sigma, 2.0));
+    let mem_inner = exp(-pow((d_in - rim_sigma * 1.45) / (rim_sigma * 0.85), 2.0)) * 0.34;
+    let light_dir = normalize(vec2<f32>(-0.7, -0.7));
+    let rim_shade = 0.65 + 0.35 * dot(best_n, light_dir);
+    let rim_val = (mem_outer + mem_inner) * rim_shade;
 
-    // Delicate double-leaflet lipid membrane scatter peak right along d_in == 0
-    let mem_env = exp(-pow(d_in / rim_sigma, 2.0));
-    let inner_leaflet = exp(-pow((d_in - rim_sigma * 1.15) / (rim_sigma * 0.9), 2.0)) * 0.28;
-    let focus_sharp = 1.0 - dof_blur * 0.42;
-    let mem_scatter = (mem_env + inner_leaflet) * grazing * (0.52 + stiff * 0.24) * focus_sharp
-        + best_pore * mem_env * 0.16 * focus_sharp;
+    // As user zooms in close (zoom > 2.2), open cytosol slightly more translucent so the ~112 packed Hb molecules pop!
+    let zoom_cutaway = smoothstep(1.8, 5.0, cam.zoom);
+    let body_alpha = body_mask * mix(0.68, 0.34, zoom_cutaway) * (0.45 + 0.55 * biconcave_h);
 
-    // Optical phase thickness: smooth 3D cytosol pillow + delicate refractive lipid rim
-    let phase_h = body_mask * (0.36 + cyto_richness * 0.22) * dome + mem_env * 0.24 * lit_side;
+    let sel = select(0.0, 1.0, cid == cam.selected_cell);
+    let final_rgb = mix(body_col, vec3<f32>(0.35, 0.82, 0.98), sel * 0.35);
+    let rim_rgb = mix(hb_base * 0.72 + vec3<f32>(0.22, 0.12, 0.12), vec3<f32>(0.45, 0.90, 1.0), sel);
 
-    // Whisper-subtle natural optical tint purely from real internal pigment/enzyme balance (no arbitrary class paint!)
-    let pig_frac = n_pig / max(n_tot, 1.0);
-    let enz_frac = n_enz / max(n_tot, 1.0);
-    var gel_col = vec3<f32>(0.84, 0.87, 0.86);
-    gel_col = mix(gel_col, vec3<f32>(0.68, 0.79, 0.65), clamp(pig_frac * 0.75, 0.0, 0.42));
-    gel_col = mix(gel_col, vec3<f32>(0.86, 0.80, 0.68), clamp(enz_frac * 0.65, 0.0, 0.35));
-
-    // Selection highlight
-    var hl = 0.0;
-    if (cid == cam.selected_cell) { hl = 1.0; }
-    else if (cam.selected_lineage != INVALID_ID && c.lineage_id == cam.selected_lineage) { hl = 0.40; }
-    let final_col = mix(gel_col, vec3<f32>(0.68, 0.86, 0.96), hl * 0.42);
-
-    let alb_w = body_mask * (0.28 + cyto_richness * 0.20) * (0.45 + 0.55 * dome) + mem_env * 0.24;
+    let w_tot = body_alpha + mem_outer * 0.55;
+    let rgb_premul = final_rgb * body_alpha + rim_rgb * (mem_outer * 0.55);
 
     var out: FsOut;
-    out.optical = vec4<f32>(phase_h, gel_scatter + mem_scatter + hl * 0.14 * mem_env, dof_blur * alb_w, alb_w);
-    out.albedo = vec4<f32>(final_col * alb_w, alb_w);
+    out.geom_buf = vec4<f32>(biconcave_h * body_mask, rim_val + sel * mem_outer * 0.8, sel, body_mask);
+    out.color_buf = vec4<f32>(rgb_premul, w_tot);
     return out;
 }

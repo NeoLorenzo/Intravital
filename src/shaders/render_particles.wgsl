@@ -1,6 +1,6 @@
-// Pass 3: Real physically simulated sub-cellular organelles, fibers, chromatin, ATP & water molecules
-// rendered with authentic UNSTAINED OPTICAL MICROSCOPY refraction (translucent glass/lipid/chlorophyll
-// rather than opaque colored Skittles confetti!).
+// Pass 3: 62,400 Real Crowded Macromolecules (Hemoglobin Tetramers colored by live Hill-curve O2,
+// Polymerized HbS Sickle Fibers, Cortical Spectrin Hubs, Darting ATP, Platelets & Plasma).
+// Crisp direct physical rendering — ZERO fake blur, ZERO painted textures!
 
 struct CameraUniforms {
     center: vec2<f32>,
@@ -9,29 +9,28 @@ struct CameraUniforms {
     world_size: f32,
     dish_radius: f32,
     time: f32,
-    lens_mode: u32,
+    view_mode: u32,
     fluid_res: u32,
     selected_cell: u32,
-    selected_lineage: u32,
-    show_fluid_overlay: f32,
-    optical_contrast: f32,
+    o2_gradient_mode: u32,
+    dish_oxygen: f32,
+    contrast: f32,
     brush_active: f32,
     _pad0: f32,
     brush_pos_rad: vec4<f32>,
 }
 
 @group(0) @binding(0) var<uniform> cam: CameraUniforms;
-@group(0) @binding(1) var<storage, read> cells: array<Cell>;
-@group(0) @binding(2) var<storage, read> particles: array<Particle>;
-@group(0) @binding(3) var<storage, read> part_alloc: array<u32>;
+@group(0) @binding(1) var<storage, read> cells: array<RbcCell>;
+@group(0) @binding(2) var<storage, read> mols: array<Molecule>;
 
 struct VsOut {
     @builtin(position) clip_pos: vec4<f32>,
     @location(0) local_uv: vec2<f32>,
     @location(1) kind_f: f32,
-    @location(2) aux: f32,
-    @location(3) z_depth: f32,
-    @location(4) is_free: f32,
+    @location(2) o2_val: f32,
+    @location(3) energy_val: f32,
+    @location(4) poly_flag: f32,
 }
 
 fn world_to_clip(wp: vec2<f32>) -> vec4<f32> {
@@ -49,85 +48,73 @@ fn vs_main(
     out.clip_pos = vec4<f32>(2.0, 2.0, 0.0, 1.0);
     out.local_uv = vec2<f32>(0.0);
     out.kind_f = 0.0;
-    out.aux = 0.0;
-    out.z_depth = 0.5;
-    out.is_free = 0.0;
+    out.o2_val = 0.0;
+    out.energy_val = 0.0;
+    out.poly_flag = 0.0;
 
     if (pid >= MAX_PARTICLES) { return out; }
-    let st = part_alloc[pid];
-    if (st != 1u && st != 2u) { return out; }
-    let p = particles[pid];
-    if (p.kind == KIND_EMPTY) { return out; }
+    let m = mols[pid];
+    if (m.kind == KIND_EMPTY) { return out; }
 
-    var rad = 0.55;
-    var z_d = 0.5;
-    var is_free = 0.0;
-
-    if (p.host_cell < MAX_CELLS) {
-        z_d = clamp(cells[p.host_cell].z_depth + p.z_offset * 0.08, 0.0, 1.0);
-    } else {
-        z_d = clamp(0.15 + p.z_offset * 0.7, 0.0, 1.0);
-        is_free = 1.0;
+    // At macro dish zoom, skip ultra-fine intracellular & plasma dust that is sub-pixel anyway
+    // (ALWAYS draw spilled free hemoglobin plumes, platelets, and zoomed-in crowded hemoglobin!)
+    let is_free = m.host_cell >= MAX_CELLS;
+    if (cam.zoom < 1.15) {
+        if (m.kind == KIND_PLASMA && (pid & 7u) != 0u) { return out; }
+        if (!is_free && m.kind != KIND_HB) { return out; }
+        if (!is_free && m.kind == KIND_HB && (pid & 3u) != 0u) { return out; }
     }
 
-    let h_sz = rand01(pid * 2654435761u + 17u);
-    let sz_var = 0.76 + h_sz * 0.48;
+    let half_vw = (cam.viewport * 0.5) / max(cam.zoom, 0.05) + vec2<f32>(6.0);
+    if (abs(m.pos.x - cam.center.x) > half_vw.x || abs(m.pos.y - cam.center.y) > half_vw.y) {
+        return out;
+    }
+
+    let is_poly = (m.kind == KIND_HB) && ((m.flags & 1u) != 0u);
+    var rad = m.radius;
     var aspect = 1.0;
-    let rot_ang = p.phase;
+    var rot_ang = m.phase;
 
-    if (p.kind == KIND_MONOMER) {
-        rad = 0.34 * sz_var;
-    } else if (p.kind == KIND_ORGANIC) {
-        rad = 0.70 * sz_var;
+    if (m.kind == KIND_HB) {
+        rad = m.radius * 1.12; // Visibly dense ~35% crowded macromolecular packing!
+        if (is_poly) {
+            aspect = 1.85; // Polymerized HbS sickle fiber rod aligned along cell major axis!
+            if (m.host_cell < MAX_CELLS) {
+                let ax = cells[m.host_cell].shape.xy;
+                rot_ang = atan2(ax.y, ax.x);
+            }
+        } else {
+            aspect = 1.16; // Real globular hemoglobin tetramer
+        }
+    } else if (m.kind == KIND_PLATELET) {
         aspect = 1.32;
-    } else if (p.kind == KIND_ATP) {
-        rad = 0.40;
-    } else if (p.kind == KIND_PIGMENT) {
-        rad = 1.15 * sz_var; // Translucent olive thylakoid ellipsoid
-        aspect = 1.42;
-    } else if (p.kind == KIND_ENZYME) {
-        rad = 0.96 * sz_var; // Refractive translucent secretory/digestive droplet
-        aspect = 1.10;
-    } else if (p.kind == KIND_FIBER) {
-        rad = 0.55 * sz_var; // Fine actin-myosin cortical motor complex
-        aspect = 1.25;
-    } else if (p.kind == KIND_DNA) {
-        // Wider soft nucleoid chromatin halo so adjacent DNA beads merge into a coherent translucent nucleus!
-        rad = 1.55 * (0.88 + h_sz * 0.24);
-        aspect = 1.15;
     }
 
-    if (is_free > 0.5 && cam.zoom < 1.1) {
-        if (p.kind == KIND_MONOMER && (pid & 3u) != 0u) { return out; }
-    }
-
-    let dof_blur = clamp(abs(z_d - 0.5) * 1.85, 0.0, 1.0);
-    let min_px = select(1.05, 0.75, is_free > 0.5) / max(cam.zoom, 0.28);
-    let draw_r = max(rad * (1.0 + dof_blur * 0.30), min_px);
+    let min_px = select(0.95, 0.72, m.kind == KIND_PLASMA) / max(cam.zoom, 0.25);
+    let draw_r = max(rad, min_px);
 
     var q = vec2<f32>(-1.0, -1.0);
     if (vidx == 1u) { q = vec2<f32>(1.0, -1.0); }
-    else if (vidx == 2u) { q = vec2<f32>(1.0, 1.0); }
-    else if (vidx == 4u) { q = vec2<f32>(1.0, 1.0); }
+    else if (vidx == 2u || vidx == 4u) { q = vec2<f32>(1.0, 1.0); }
     else if (vidx == 5u) { q = vec2<f32>(-1.0, 1.0); }
 
     let ca = cos(rot_ang);
     let sa = sin(rot_ang);
-    let scaled_q = vec2<f32>(q.x * aspect, q.y / sqrt(aspect));
-    let rot_q = vec2<f32>(scaled_q.x * ca - scaled_q.y * sa, scaled_q.x * sa + scaled_q.y * ca);
+    let sq = vec2<f32>(q.x * aspect, q.y / sqrt(aspect));
+    let rq = vec2<f32>(sq.x * ca - sq.y * sa, sq.x * sa + sq.y * ca);
 
-    out.clip_pos = world_to_clip(p.pos + rot_q * draw_r);
+    out.clip_pos = world_to_clip(m.pos + rq * draw_r);
     out.local_uv = q;
-    out.kind_f = f32(p.kind);
-    out.aux = p.aux;
-    out.z_depth = z_d;
-    out.is_free = is_free;
+    out.kind_f = f32(m.kind);
+    out.o2_val = m.o2_bound;
+    out.energy_val = m.energy;
+    out.poly_flag = select(0.0, 1.0, is_poly);
     return out;
 }
 
 struct FsOut {
-    @location(0) optical: vec4<f32>,
-    @location(1) albedo: vec4<f32>,
+    @location(0) geom_buf: vec4<f32>,
+    @location(1) color_buf: vec4<f32>,
 }
 
 @fragment
@@ -136,68 +123,65 @@ fn fs_main(in: VsOut) -> FsOut {
     if (r2 > 1.0) { discard; }
     let r = sqrt(r2);
     let dome = sqrt(max(0.0, 1.0 - r2));
-    let soft_fall = exp(-r2 * 2.6);
-    let rim = smoothstep(0.42, 0.88, r) * (1.0 - smoothstep(0.88, 1.0, r));
-    let dof_blur = clamp(abs(in.z_depth - 0.5) * 1.85, 0.0, 1.0);
-    let focus_w = 1.0 - dof_blur * 0.45;
-
+    let rim = smoothstep(0.48, 0.90, r) * (1.0 - smoothstep(0.90, 1.0, r));
     let kind = u32(round(in.kind_f));
-    var col = vec3<f32>(0.76, 0.79, 0.78);
-    var phase_h = 0.0;
-    var scatter = 0.0;
+
+    var col = vec3<f32>(0.8, 0.8, 0.8);
+    var h = 0.0;
+    var scat = 0.0;
     var w = 0.0;
 
-    if (kind == KIND_MONOMER) {
-        // Ultra-subtle dissolved crystalline water speck
-        col = vec3<f32>(0.72, 0.78, 0.80);
-        let f_scale = select(0.48, 0.24, in.is_free > 0.5);
-        phase_h = soft_fall * 0.12 * f_scale;
-        scatter = soft_fall * 0.24 * f_scale * focus_w;
-        w = soft_fall * 0.22 * f_scale;
-    } else if (kind == KIND_ORGANIC) {
-        // Translucent wispy organic lipid/protein floc debris
-        col = vec3<f32>(0.68, 0.60, 0.46);
-        let f_scale = select(0.70, 0.46, in.is_free > 0.5);
-        phase_h = soft_fall * 0.24 * f_scale;
-        scatter = (soft_fall * 0.22 + rim * 0.34) * f_scale * focus_w;
-        w = soft_fall * 0.44 * f_scale;
+    if (kind == KIND_HB) {
+        // Real Hemoglobin Tetramer: smooth arterial scarlet (oxy) <-> venous burgundy-purple (deoxy)!
+        let oxy = vec3<f32>(0.88, 0.16, 0.14);
+        let deoxy = vec3<f32>(0.42, 0.08, 0.28);
+        var hb_col = mix(deoxy, oxy, clamp(in.o2_val, 0.0, 1.0));
+        // Polymerized HbS sickle fiber rods gleam slightly brighter violet-crimson so sickling is unmistakably clear!
+        if (in.poly_flag > 0.5) {
+            hb_col = mix(hb_col, vec3<f32>(0.72, 0.18, 0.48), 0.55);
+        }
+        // Subtle 3D specular molecular highlight on each globular tetramer!
+        let spec = pow(max(0.0, 1.0 - length(in.local_uv + vec2<f32>(0.28, 0.28))), 3.0);
+        col = hb_col * (0.72 + 0.38 * dome) + vec3<f32>(0.28, 0.14, 0.14) * spec;
+        let zoom_vis = smoothstep(0.85, 2.8, cam.zoom);
+        h = dome * (0.28 + 0.32 * zoom_vis);
+        scat = (dome * 0.24 + rim * 0.52) * (0.35 + 0.65 * zoom_vis);
+        w = dome * (0.45 + 0.50 * zoom_vis);
+    } else if (kind == KIND_SPECTRIN) {
+        // Cortical spectrin-actin junction hub
+        col = mix(vec3<f32>(0.82, 0.72, 0.66), vec3<f32>(0.98, 0.90, 0.76), in.energy_val * 0.6);
+        h = dome * 0.34;
+        scat = dome * 0.32 + rim * 0.52;
+        w = dome * 0.72;
     } else if (kind == KIND_ATP) {
-        // Delicate warm-ivory micro-vesicle / ATP shuttle sparkle
-        let core = exp(-r2 * 5.2);
-        col = vec3<f32>(0.93, 0.91, 0.80);
-        phase_h = core * 0.12;
-        scatter = core * (0.48 + in.aux * 0.30) * focus_w;
-        w = core * 0.38;
-    } else if (kind == KIND_PIGMENT) {
-        // Natural muted olive-chlorophyll translucent thylakoid ellipsoid (refractive rim + soft body!)
-        col = mix(vec3<f32>(0.30, 0.46, 0.25), vec3<f32>(0.44, 0.58, 0.36), dome * 0.5 + in.aux * 0.25);
-        phase_h = dome * 0.42;
-        scatter = (soft_fall * 0.16 + rim * 0.48) * focus_w;
-        w = (soft_fall * 0.58 + rim * 0.22);
-    } else if (kind == KIND_ENZYME) {
-        // Translucent warm-ivory/amber refractive secretory vesicle (bright refractive shell, clear center!)
-        col = mix(vec3<f32>(0.74, 0.65, 0.48), vec3<f32>(0.86, 0.80, 0.68), rim * 0.6);
-        phase_h = dome * 0.36;
-        scatter = (soft_fall * 0.14 + rim * 0.56) * focus_w;
-        w = (soft_fall * 0.36 + rim * 0.34);
-    } else if (kind == KIND_FIBER) {
-        // Subtle silvery-warm cortical actin-myosin anchor node
-        col = vec3<f32>(0.78, 0.73, 0.70);
-        phase_h = soft_fall * 0.24;
-        scatter = (soft_fall * 0.22 + rim * 0.36) * focus_w;
-        w = soft_fall * 0.42;
-    } else if (kind == KIND_DNA) {
-        // Coherent translucent refractive nucleoid/chromatin cloud + denser inner nucleosome core!
-        let halo = exp(-r2 * 2.2);
-        let core = exp(-r2 * 10.0);
-        col = mix(vec3<f32>(0.68, 0.73, 0.78), vec3<f32>(0.54, 0.60, 0.69), core * 0.65);
-        phase_h = halo * 0.28 + core * 0.22;
-        scatter = (halo * 0.14 + core * 0.32) * focus_w;
-        w = halo * 0.36 + core * 0.34;
+        // Crisp tiny glycolytic ATP spark zipping through the crowded hemoglobin!
+        let core = exp(-r2 * 4.2);
+        col = vec3<f32>(0.98, 0.88, 0.44);
+        h = core * 0.22;
+        scat = core * (0.65 + in.energy_val * 0.45);
+        w = core * 0.75;
+    } else if (kind == KIND_PLATELET) {
+        // Pale irregular refractile blood platelet fragment drifting in plasma
+        let ang = atan2(in.local_uv.y, in.local_uv.x);
+        let lim = 0.85 + 0.12 * sin(ang * 3.0 + in.energy_val * 6.0);
+        if (r > lim) { discard; }
+        let u = r / lim;
+        let p_dome = sqrt(max(0.0, 1.0 - u * u));
+        col = mix(vec3<f32>(0.68, 0.66, 0.76), vec3<f32>(0.84, 0.82, 0.90), p_dome * 0.6);
+        h = p_dome * 0.38;
+        scat = p_dome * 0.28 + rim * 0.55;
+        w = p_dome * 0.68;
+    } else {
+        // Free plasma protein / glucose / chylomicron macromolecule (makes circular dish current visibly alive!)
+        let core = exp(-r2 * 3.0);
+        col = vec3<f32>(0.74, 0.78, 0.82);
+        h = core * 0.14;
+        scat = core * 0.26;
+        w = core * 0.30;
     }
 
     var out: FsOut;
-    out.optical = vec4<f32>(phase_h, scatter, dof_blur * w, w * 0.15);
-    out.albedo = vec4<f32>(col * w, w);
+    out.geom_buf = vec4<f32>(h, scat, 0.0, w * 0.15);
+    out.color_buf = vec4<f32>(col * w, w);
     return out;
 }

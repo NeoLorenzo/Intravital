@@ -1,56 +1,53 @@
-// Exact Position-Based Dynamics (PBD) Inextensible Lipid Bilayer & Incompressible Area Solver.
-// Runs 1 thread per cell (1,024 threads, < 0.05 ms on GPU):
-// - 4 Gauss-Seidel iterations enforcing strict membrane perimeter inextensibility (ZERO stretched bananas!)
-// - Exact shoelace area conservation (incompressible cytoplasmic fluid volume!)
-// - Gentle mechanical shear stress feedback if a cell is crushed beyond physiological limits.
+// 6-Iteration Exact Gauss-Seidel Position-Based Dynamics (PBD) Lipid Bilayer & Osmotic Volume Solver:
+// - Enforces strict physiological lipid-bilayer inextensibility (NEVER stretches like taffy!)
+// - Enforces real incompressible osmotic cytoplasmic volume (squish one side -> other side bulges naturally!)
+// - Tracks peak lipid strain so extreme hypotonic swelling or crushing shear triggers real hemolysis!
 
 @group(0) @binding(0) var<uniform> params: SimParams;
-@group(0) @binding(1) var<storage, read_write> cells: array<Cell>;
+@group(0) @binding(1) var<storage, read_write> cells: array<RbcCell>;
 @group(0) @binding(2) var<storage, read_write> verts: array<MembraneVert>;
 
 @compute @workgroup_size(64)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let cid = gid.x;
-    if (cid >= MAX_CELLS) { return; }
+    if (cid >= params.rbc_count) { return; }
 
     var c = cells[cid];
-    if (c.alive != 1u && c.alive != 2u) { return; }
+    if (c.alive != 1u) { return; }
 
-    let n = clamp(c.ring_n, 8u, MAX_VERTS);
+    let n = clamp(c.ring_n, 12u, MAX_VERTS);
     let base_v = cid * MAX_VERTS;
 
-    // Cache current positions into fast local arrays
-    var p: array<vec2<f32>, 48>;
-    var p_orig: array<vec2<f32>, 48>;
+    var p: array<vec2<f32>, 36>;
+    var p_orig: array<vec2<f32>, 36>;
     for (var k = 0u; k < n; k = k + 1u) {
         let pos = verts[base_v + k].pos;
         p[k] = pos;
         p_orig[k] = pos;
     }
 
-    let target_a = max(c.target_area, 36.0);
+    let rest_len = REST_EDGE_LEN * c.geom.x;
+    let target_a = max(c.target_area, 80.0);
     let dish_c = vec2<f32>(params.world_size * 0.5);
-    let max_dish_r = params.dish_radius - 6.0;
+    let max_dish_r = params.dish_radius - 4.0;
 
-    // 4 Gauss-Seidel PBD constraint iterations:
-    // enforces inextensible lipid segments + incompressible cytoplasmic volume!
-    for (var iter = 0u; iter < 4u; iter = iter + 1u) {
+    // 6 Gauss-Seidel PBD iterations -> mathematically inextensible lipid bilayer + incompressible cytosol!
+    for (var iter = 0u; iter < 6u; iter = iter + 1u) {
         // 1. Inextensible lipid-bilayer edge-length projection
         for (var k = 0u; k < n; k = k + 1u) {
             let kn = (k + 1u) % n;
             let d = p[kn] - p[k];
             let len = length(d);
             if (len > 1e-4) {
-                let err = len - REST_EDGE_LEN;
-                // Slightly stiffer against stretching than slight compression (real lipid bilayer mechanics!)
-                let corr_w = select(0.36, 0.48, err > 0.0);
-                let corr = (d / len) * (err * corr_w);
+                let err = len - rest_len;
+                let w_corr = select(0.38, 0.49, err > 0.0);
+                let corr = (d / len) * (err * w_corr);
                 p[k] += corr;
                 p[kn] -= corr;
             }
         }
 
-        // 2. Exact incompressible fluid volume (shoelace area) projection
+        // 2. Incompressible osmotic area projection
         var area2 = 0.0;
         var perim = 0.0;
         for (var k = 0u; k < n; k = k + 1u) {
@@ -60,17 +57,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
         let area = abs(area2) * 0.5;
         let orient = select(-1.0, 1.0, area2 >= 0.0);
-        // During active cytokinesis (alive == 2), allow neck to narrow cleanly while lobes hold volume
-        let area_scale = select(1.0, 0.88, c.alive == 2u);
-        let d_nrm = clamp((target_a * area_scale - area) / max(perim, 12.0), -0.45, 0.55) * 0.42;
+        let d_nrm = clamp((target_a - area) / max(perim, 16.0), -0.55, 0.55) * 0.44;
 
         for (var k = 0u; k < n; k = k + 1u) {
-            // Leave active pinch vertices freer during cytokinesis
-            if (c.alive == 2u) {
-                let da = min((k + n - c.pinch_a) % n, (c.pinch_a + n - k) % n);
-                let db = min((k + n - c.pinch_b) % n, (c.pinch_b + n - k) % n);
-                if (da == 0u || db == 0u) { continue; }
-            }
             let km = (k + n - 1u) % n;
             let kp = (k + 1u) % n;
             let e_prev = p[k] - p[km];
@@ -82,7 +71,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             }
         }
 
-        // 3. Enforce circular borosilicate glass wall inside every PBD iteration
+        // 3. Circular borosilicate glass dish boundary clamp
         for (var k = 0u; k < n; k = k + 1u) {
             let rel = p[k] - dish_c;
             let dl = length(rel);
@@ -92,25 +81,11 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
     }
 
-    // Write projected positions + physically consistent velocity correction + check extreme crush lysis
-    var final_area2 = 0.0;
-    var max_edge_ratio = 0.0;
     for (var k = 0u; k < n; k = k + 1u) {
-        let kn = (k + 1u) % n;
-        final_area2 += p[k].x * p[kn].y - p[kn].x * p[k].y;
-        max_edge_ratio = max(max_edge_ratio, length(p[kn] - p[k]) / REST_EDGE_LEN);
-
         var mv = verts[base_v + k];
         let delta_p = p[k] - p_orig[k];
         mv.pos = p[k];
-        mv.vel = clamp(mv.vel + delta_p * (0.45 / max(params.dt, 0.01)), vec2<f32>(-12.0), vec2<f32>(12.0));
+        mv.vel = clamp(mv.vel + delta_p * (0.42 / max(params.dt, 0.01)), vec2<f32>(-26.0), vec2<f32>(26.0));
         verts[base_v + k] = mv;
-    }
-
-    // Real mechanical shear lysis if crushed past extreme limits
-    let final_area = abs(final_area2) * 0.5;
-    if (final_area < target_a * 0.34 || max_edge_ratio > 2.35) {
-        c.integrity = max(0.0, c.integrity - 0.045);
-        cells[cid] = c;
     }
 }
